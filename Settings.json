@@ -1,0 +1,38 @@
+{
+  "ScaleFactor": 2,
+  "Position": {
+    "X": 1.0,
+    "Y": 0.025
+  },
+  "Offset": {
+    "X": -16.0,
+    "Y": 0.0
+  },
+  "ScreenName": "",
+  "ShowArtistName": true,
+  "ShowPlaybackStatus": false,
+  "HideAutomatically": 5.0,
+  "TextColor": "#CACCCCFF",
+  "Outline": {
+    "Enabled": true,
+    "Color": "#0E1012FF",
+    "Thickness": 1
+  },
+  "Background": {
+    "Enabled": false,
+    "Color": "#0E1012E6",
+    "CornerRadius": 4,
+    "PaddingX": 8,
+    "PaddingY": 3
+  },
+  "WindowOpacity": 1.0,
+  "Animation": {
+    "AppearDuration": 0.75,
+    "DisappearDuration": 0.75,
+    "DelayDuration": 0.5,
+    "SlideDistance": 0.0
+  },
+  "Format": "",
+  "PreferredPlayers": [],
+  "IgnorePlayers": []
+}
