@@ -1,5 +1,6 @@
 use crate::config::Rgba;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePreset {
     pub name: &'static str,
     pub description: &'static str,
@@ -83,10 +84,79 @@ pub const THEMES: &[ThemePreset] = &[
     },
 ];
 
+const STYLIX_DESCRIPTION: &str = "Live palette from ~/.config/stylix/palette.json";
+
 pub fn find(name: &str) -> Option<&'static ThemePreset> {
     let name = name.trim();
-    if name.is_empty() || name.eq_ignore_ascii_case("custom") {
+    if name.is_empty() || name.eq_ignore_ascii_case("custom") || name.eq_ignore_ascii_case("stylix")
+    {
         return None;
     }
     THEMES.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+}
+
+pub fn is_stylix(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("stylix")
+}
+
+pub fn stylix_palette_path() -> Option<std::path::PathBuf> {
+    let base = if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        std::path::PathBuf::from(dir)
+    } else {
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config")
+    };
+    Some(base.join("stylix").join("palette.json"))
+}
+
+/// Parse a Stylix `palette.json` (base16 keys without `#`).
+pub fn parse_stylix_palette(json: &str) -> Option<ThemePreset> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let get = |key: &str| -> Option<Rgba> {
+        let raw = value.get(key)?.as_str()?;
+        let mut text = raw.trim().trim_start_matches('#').to_string();
+        if text.len() == 6 {
+            text.push_str("FF");
+        }
+        if text.len() != 8 {
+            return None;
+        }
+        let n = u32::from_str_radix(&text, 16).ok()?;
+        Some(Rgba {
+            r: (n >> 24) as u8,
+            g: (n >> 16) as u8,
+            b: (n >> 8) as u8,
+            a: n as u8,
+        })
+    };
+    let text = get("base05")?;
+    let outline = get("base00")?;
+    let background = Rgba { a: 0xE6, ..outline };
+    Some(ThemePreset {
+        name: "stylix",
+        description: STYLIX_DESCRIPTION,
+        text,
+        outline,
+        background,
+    })
+}
+
+pub fn load_stylix_palette() -> Option<ThemePreset> {
+    let path = stylix_palette_path()?;
+    let json = std::fs::read_to_string(path).ok()?;
+    parse_stylix_palette(&json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stylix_palette() {
+        let json = r##"{"base00":"0e1012","base05":"cacccc","base09":"ba6b40"}"##;
+        let p = parse_stylix_palette(json).unwrap();
+        assert_eq!(p.text, rgb(0xCACCCCFF));
+        assert_eq!(p.outline, rgb(0x0E1012FF));
+        assert_eq!(p.background.a, 0xE6);
+        assert!(parse_stylix_palette("{}").is_none());
+    }
 }

@@ -51,7 +51,9 @@ impl BmfFont {
                 }
             }
             let get_i = |key: &str, fallback: i32| -> i32 {
-                kv.get(key).and_then(|v| v.parse::<i32>().ok()).unwrap_or(fallback)
+                kv.get(key)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(fallback)
             };
             match kind {
                 "common" => {
@@ -161,7 +163,10 @@ impl Fonts {
         let ramche = BmfFont::load(RAMCHE_FNT, RAMCHE_PNG)
             .map_err(|e| format!("failed to load Ramche: {e}"))?;
         let line_height = music.line_height;
-        Ok(Self { fonts: [music, shino, ramche], line_height })
+        Ok(Self {
+            fonts: [music, shino, ramche],
+            line_height,
+        })
     }
 
     pub fn resolve(&self, ch: char) -> Option<(usize, &Glyph)> {
@@ -190,5 +195,11 @@ impl Fonts {
             }
         }
         width as f32
+    }
+
+    pub fn advance(&self, ch: char) -> f32 {
+        self.resolve(ch)
+            .map(|(_, g)| g.x_advance as f32)
+            .unwrap_or(0.0)
     }
 }
