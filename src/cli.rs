@@ -27,6 +27,7 @@ enum Override {
     Opacity(f64),
     Artist(bool),
     Status(bool),
+    Tray(bool),
     HideAfter(Option<f32>),
     Format(String),
     Appear(f32),
@@ -64,7 +65,15 @@ pub struct Cli {
     pub doctor: bool,
     pub toggle: bool,
     pub reload: bool,
+    pub quit: bool,
+    pub install_startup: bool,
+    pub uninstall_startup: bool,
     pub all_screens: bool,
+    pub detach: bool,
+    /// Indices (into the argument list passed to `parse_from`, i.e. argv
+    /// without the program name) of `--detach` flags that were parsed as
+    /// standalone options rather than consumed as another option's value.
+    pub detach_arg_indices: Vec<usize>,
     overrides: Vec<Override>,
 }
 
@@ -79,6 +88,9 @@ pub enum Action {
     Doctor,
     Toggle,
     Reload,
+    Quit,
+    InstallStartup,
+    UninstallStartup,
     Run,
 }
 
@@ -102,6 +114,12 @@ impl Cli {
             Action::Toggle
         } else if self.reload {
             Action::Reload
+        } else if self.quit {
+            Action::Quit
+        } else if self.install_startup {
+            Action::InstallStartup
+        } else if self.uninstall_startup {
+            Action::UninstallStartup
         } else {
             Action::Run
         }
@@ -200,6 +218,7 @@ fn apply_one(settings: &mut Settings, o: &Override) {
         Override::Opacity(f) => settings.window_opacity = *f,
         Override::Artist(v) => settings.show_artist_name = *v,
         Override::Status(v) => settings.show_playback_status = *v,
+        Override::Tray(v) => settings.tray_icon = *v,
         Override::HideAfter(v) => settings.hide_automatically = *v,
         Override::Format(s) => settings.format = s.clone(),
         Override::Appear(f) => settings.animation.appear_duration = *f,
@@ -298,10 +317,11 @@ impl Cli {
         I: IntoIterator<Item = String>,
     {
         let mut cli = Cli::default();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
+        let mut args = args.into_iter().enumerate();
+        while let Some((index, arg)) = args.next() {
             let mut next = |name: &str| -> Result<String, String> {
                 args.next()
+                    .map(|(_, value)| value)
                     .ok_or_else(|| format!("missing value for {name}"))
             };
             match arg.as_str() {
@@ -316,7 +336,14 @@ impl Cli {
                 "--doctor" => cli.doctor = true,
                 "--toggle" => cli.toggle = true,
                 "--reload" => cli.reload = true,
+                "--quit" => cli.quit = true,
+                "--install-startup" => cli.install_startup = true,
+                "--uninstall-startup" => cli.uninstall_startup = true,
                 "--all-screens" => cli.all_screens = true,
+                "--detach" => {
+                    cli.detach = true;
+                    cli.detach_arg_indices.push(index);
+                }
                 "-c" | "--config" => cli.config = Some(PathBuf::from(next(&arg)?)),
                 "--preset" => {
                     let v = parse_preset(&next(&arg)?)?;
@@ -402,6 +429,8 @@ impl Cli {
                 "--no-artist" => cli.overrides.push(Override::Artist(false)),
                 "--status" | "--playback-status" => cli.overrides.push(Override::Status(true)),
                 "--no-status" => cli.overrides.push(Override::Status(false)),
+                "--tray" => cli.overrides.push(Override::Tray(true)),
+                "--no-tray" => cli.overrides.push(Override::Tray(false)),
                 "--hide-after" => {
                     let raw = next(&arg)?;
                     let value = if raw.eq_ignore_ascii_case("never") {
@@ -449,7 +478,7 @@ impl Cli {
 
 pub fn print_help() {
     println!(
-        "deltatune {} — event-driven MPRIS now-playing overlay for wlr-layer-shell\n\n\
+        "deltatune {} — event-driven now-playing overlay for Wayland (Linux) and Windows\n\n\
 Usage: deltatune [options]\n\n\
 Position:\n  \
   --preset NAME            topleft, topright, bottomleft, bottomright, chapter1, chapter5\n  \
@@ -459,7 +488,7 @@ Position:\n  \
   --offset X,Y             extra pixel offset (e.g. -10,20)\n  \
   --offset-x N             extra horizontal pixel offset\n  \
   --offset-y N             extra vertical pixel offset\n  \
-  --screen NAME            monitor to show on (e.g. eDP-1); empty means all outputs\n\n\
+  --screen NAME            monitor to show on (e.g. eDP-1 on Linux, DISPLAY1 on Windows);\n                           empty means all monitors\n\n\
 Themes and accents (hot-reload while running with --set):\n  \
   --theme NAME|custom      built-in color theme, 'stylix', or custom (see --list-themes)\n  \
   --accent COLOR|none      master accent: drives text, outline and panel color\n  \
@@ -484,6 +513,7 @@ Appearance:\n  \
 Behavior:\n  \
   --artist / --no-artist   show/hide artist name\n  \
   --status / --no-status   show/hide playback status icon\n  \
+  --tray / --no-tray       Windows: show or hide the notification-area icon\n  \
   --hide-after SEC|never   hide automatically after N seconds\n  \
   --format TEMPLATE        text template: {{title}}, {{artist}}, {{album}}, {{player}},\n  \
                            {{status}}, {{statusIcon}}\n  \
@@ -497,20 +527,24 @@ Behavior:\n  \
   --max-width F            max overlay width as fraction of output, 0 = off\n  \
   --marquee / --no-marquee opt-in scrolling for titles longer than max width\n  \
   --marquee-speed F        marquee speed in font pixels/second\n  \
-  --prefer LIST            comma-separated preferred MPRIS players\n  \
-  --ignore LIST            comma-separated MPRIS players to ignore\n\n\
+  --prefer LIST            comma-separated preferred player names\n  \
+  --ignore LIST            comma-separated player names to ignore\n\n\
 Other:\n  \
   --config PATH            use a different settings file\n  \
-  --list-players           list active MPRIS players and exit\n  \
+  --list-players           list active media players and exit (MPRIS / SMTC)\n  \
   --show                   print the resolved settings/colors and exit\n  \
   --preview                print the overlay text for the current player and exit\n  \
-  --doctor                 check Wayland, layer-shell, D-Bus, fonts and config\n  \
-  --toggle                 send SIGUSR2 to the running service (hide/show)\n  \
-  --reload                 send SIGUSR1 to the running service (reload config)\n  \
+  --doctor                 check display backend, media sessions, fonts and config\n  \
+  --toggle                 ask the running service to hide/show the overlay\n  \
+  --reload                 ask the running service to reload the config\n  \
+  --quit                   ask the running service to exit and wait until it stops\n  \
+  --install-startup        start the overlay automatically at login\n  \
+  --uninstall-startup      remove the login startup entry\n  \
+  --detach                 run the overlay in the background, detached from the terminal\n                           (log file next to the PID file)\n  \
   --all-screens            accepted for compatibility (all outputs by default)\n  \
   -h, --help               show this help\n  \
   -V, --version            show version\n\n\
-Signals: SIGUSR1 reloads the settings file, SIGUSR2 toggles the overlay.",
+Signals (Linux): SIGUSR1 reloads settings, SIGUSR2 toggles the overlay, SIGTERM quits.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -630,6 +664,10 @@ mod tests {
             "--doctor",
             "--toggle",
             "--reload",
+            "--quit",
+            "--install-startup",
+            "--uninstall-startup",
+            "--detach",
         ]))
         .unwrap();
         assert_eq!(all.action(), Action::Help);
@@ -682,6 +720,24 @@ mod tests {
             Action::Reload
         );
         assert_eq!(
+            Cli::parse_from(args(&["--quit", "--install-startup"]))
+                .unwrap()
+                .action(),
+            Action::Quit
+        );
+        assert_eq!(
+            Cli::parse_from(args(&["--install-startup", "--uninstall-startup"]))
+                .unwrap()
+                .action(),
+            Action::InstallStartup
+        );
+        assert_eq!(
+            Cli::parse_from(args(&["--uninstall-startup", "--set"]))
+                .unwrap()
+                .action(),
+            Action::UninstallStartup
+        );
+        assert_eq!(
             Cli::parse_from(args(&["--set", "--save"]))
                 .unwrap()
                 .action(),
@@ -690,10 +746,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_startup_flags() {
+        let install = Cli::parse_from(args(&["--install-startup"])).unwrap();
+        assert!(install.install_startup);
+        assert!(!install.uninstall_startup);
+        assert_eq!(install.action(), Action::InstallStartup);
+
+        let uninstall = Cli::parse_from(args(&["--uninstall-startup"])).unwrap();
+        assert!(!uninstall.install_startup);
+        assert!(uninstall.uninstall_startup);
+        assert_eq!(uninstall.action(), Action::UninstallStartup);
+
+        let plain = Cli::parse_from(args(&["--detach"])).unwrap();
+        assert!(!plain.install_startup);
+        assert!(!plain.uninstall_startup);
+    }
+
+    #[test]
     fn parses_control_action_flags() {
         let cli = Cli::parse_from(args(&[
             "--toggle",
             "--reload",
+            "--detach",
             "--show",
             "--preview",
             "--doctor",
@@ -701,8 +775,60 @@ mod tests {
         .unwrap();
         assert!(cli.toggle);
         assert!(cli.reload);
+        assert_eq!(
+            Cli::parse_from(args(&["--quit"])).unwrap().action(),
+            Action::Quit
+        );
+        assert!(cli.detach);
+        let colored = Cli::parse_from(args(&["--background", "red"])).unwrap();
+        assert!(!colored.detach);
         assert!(cli.show);
         assert!(cli.preview);
         assert!(cli.doctor);
+    }
+
+    #[test]
+    fn detach_flag_records_only_standalone_indices() {
+        let format_value = Cli::parse_from(args(&["--format", "--detach"])).unwrap();
+        assert!(!format_value.detach);
+        assert!(format_value.detach_arg_indices.is_empty());
+
+        let config_value = Cli::parse_from(args(&["-c", "--detach"])).unwrap();
+        assert!(!config_value.detach);
+        assert!(config_value.detach_arg_indices.is_empty());
+
+        let detached = Cli::parse_from(args(&["--detach", "--theme", "dracula"])).unwrap();
+        assert!(detached.detach);
+        assert_eq!(detached.detach_arg_indices, vec![0]);
+
+        let repeated = Cli::parse_from(args(&[
+            "--theme", "dracula", "--detach", "--scale", "3", "--detach",
+        ]))
+        .unwrap();
+        assert!(repeated.detach);
+        assert_eq!(repeated.detach_arg_indices, vec![2, 5]);
+    }
+
+    #[test]
+    fn tray_flags() {
+        let plain = Cli::parse_from(args(&[])).unwrap();
+        let mut s = Settings::default();
+        assert!(s.tray_icon);
+        plain.apply_overrides(&mut s);
+        assert!(s.tray_icon);
+
+        let tray = Cli::parse_from(args(&["--tray"])).unwrap();
+        let mut s = Settings {
+            tray_icon: false,
+            ..Settings::default()
+        };
+        tray.apply_overrides(&mut s);
+        assert!(s.tray_icon);
+
+        let no_tray = Cli::parse_from(args(&["--no-tray"])).unwrap();
+        let mut s = Settings::default();
+        no_tray.apply_overrides(&mut s);
+        assert!(!s.tray_icon);
+        assert_eq!(no_tray.action(), Action::Run);
     }
 }

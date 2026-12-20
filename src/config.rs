@@ -403,6 +403,9 @@ pub struct Settings {
     pub show_artist_name: bool,
     #[serde(rename = "ShowPlaybackStatus")]
     pub show_playback_status: bool,
+    /// Windows only: show the notification-area tray icon.
+    #[serde(rename = "TrayIcon")]
+    pub tray_icon: bool,
     #[serde(rename = "HideAutomatically")]
     pub hide_automatically: Option<f32>,
     #[serde(rename = "TextColor")]
@@ -441,6 +444,7 @@ impl Default for Settings {
             max_width: 0.92,
             show_artist_name: true,
             show_playback_status: false,
+            tray_icon: true,
             hide_automatically: Some(5.0),
             text_color: ColorSpec::Rgba(Rgba::WHITE),
             outline: Outline::default(),
@@ -626,23 +630,45 @@ impl Settings {
             }
         }
         let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(".tmp");
+        tmp.push(format!(".tmp.{}", std::process::id()));
         let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::write(&tmp, &text) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         Ok(text)
     }
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(dir).join("deltatune").join("Settings.json")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".local/share/deltatune")
-            .join("Settings.json")
-    } else {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            return PathBuf::from(dir).join("deltatune").join("Settings.json");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("deltatune")
+                .join("Settings.json");
+        }
         PathBuf::from("Settings.json")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+            PathBuf::from(dir).join("deltatune").join("Settings.json")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join(".local/share/deltatune")
+                .join("Settings.json")
+        } else {
+            PathBuf::from("Settings.json")
+        }
     }
 }
 
@@ -728,5 +754,32 @@ mod tests {
         assert_eq!(back.accent, s.accent);
         assert_eq!(back.hide_automatically, None);
         assert_eq!(back.format, "{player}: {title}");
+    }
+
+    #[test]
+    fn tray_icon_defaults_true_when_missing() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.tray_icon);
+        assert!(Settings::default().tray_icon);
+        let s: Settings = serde_json::from_str(r#"{"Theme":"dracula"}"#).unwrap();
+        assert!(s.tray_icon);
+    }
+
+    #[test]
+    fn tray_icon_false_round_trips_save_load() {
+        let dir = std::env::temp_dir().join(format!("deltatune-tray-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Settings.json");
+        let s = Settings {
+            tray_icon: false,
+            ..Settings::default()
+        };
+        let json = s.to_json_pretty().unwrap();
+        assert!(json.contains("\"TrayIcon\": false"), "{json}");
+        s.save_atomic(&path).unwrap();
+        let (back, _) = Settings::load(&path).unwrap();
+        assert!(!back.tray_icon);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
