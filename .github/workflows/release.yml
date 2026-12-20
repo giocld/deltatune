@@ -30,19 +30,17 @@ jobs:
       - name: Package binaries
         shell: bash
         run: |
-          mkdir -p release
           for bin in ${{ matrix.bins }}; do
-            cp "target/${{ matrix.target }}/release/$bin" "release/${{ matrix.asset_prefix }}-$bin"
+            cp "target/${{ matrix.target }}/release/$bin" "${{ matrix.asset_prefix }}-$bin"
           done
-          cd release
-          tar czf "../${{ matrix.asset_prefix }}.tar.gz" .
+          tar czf "${{ matrix.asset_prefix }}.tar.gz" ${{ matrix.asset_prefix }}-*
       - name: Upload release assets
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_prefix }}
           path: |
             ${{ matrix.asset_prefix }}.tar.gz
-            release/
+            ${{ matrix.asset_prefix }}-*
 
   release:
     needs: build
@@ -61,7 +59,4 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
-            artifacts/*.tar.gz \
-            artifacts/deltatune-windows-x86_64-deltatune.exe \
-            artifacts/deltatune-windows-x86_64-deltatunew.exe \
-            artifacts/deltatune-linux-x86_64-deltatune
+            artifacts/*
