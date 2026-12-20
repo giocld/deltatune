@@ -117,12 +117,16 @@ mod platform {
         _file: std::fs::File,
     }
 
+    fn lock_path() -> PathBuf {
+        let mut path = pidfile_path().into_os_string();
+        path.push(".lock");
+        PathBuf::from(path)
+    }
+
     /// Take the single-instance lock, or report the PID that already holds it.
     pub fn acquire_instance() -> Result<InstanceGuard, String> {
         use std::os::fd::AsRawFd;
-        let mut path = pidfile_path().into_os_string();
-        path.push(".lock");
-        let path = PathBuf::from(path);
+        let path = lock_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -139,14 +143,31 @@ mod platform {
         Ok(InstanceGuard { _file: file })
     }
 
-    pub fn process_is_deltatune(pid: u32) -> bool {
+    /// Whether an overlay instance currently holds the single-instance lock.
+    pub fn instance_running() -> bool {
+        use std::os::fd::AsRawFd;
+        let path = lock_path();
+        let file = match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            // We got it, so nobody else holds it; release immediately.
+            unsafe {
+                let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            false
+        } else {
+            io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+        }
+    }
+
+    pub fn process_exists(pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
-        match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-            Ok(comm) => comm.trim() == "deltatune",
-            Err(_) => false,
-        }
+        Path::new(&format!("/proc/{pid}")).exists()
     }
 
     fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
@@ -168,11 +189,16 @@ mod platform {
                 path.display()
             )
         })?;
-        if !process_is_deltatune(pid) {
+        if !process_exists(pid) {
             return Err(format!(
-                "stale PID file {}: process {} is not deltatune",
-                path.display(),
-                pid
+                "stale PID file {}: process {pid} is not running",
+                path.display()
+            ));
+        }
+        if !instance_running() {
+            return Err(format!(
+                "stale PID file {}: no running deltatune instance",
+                path.display()
             ));
         }
         send_signal(pid, kind.signal())
@@ -186,11 +212,11 @@ mod platform {
     use super::*;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, STILL_ACTIVE, WPARAM,
     };
     use windows::Win32::System::Threading::{
-        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateMutexW, GetExitCodeProcess, OpenMutexW, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_ACCESS_RIGHTS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
@@ -239,7 +265,27 @@ mod platform {
         std::env::temp_dir().join(PID_FILENAME)
     }
 
-    pub fn process_is_deltatune(pid: u32) -> bool {
+    /// Whether an overlay instance currently holds the single-instance mutex.
+    pub fn instance_running() -> bool {
+        // SYNCHRONIZE (0x0010_0000): only need the right to open/close it.
+        match unsafe {
+            OpenMutexW(
+                SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+                false,
+                INSTANCE_MUTEX,
+            )
+        } {
+            Ok(handle) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn process_exists(pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
@@ -247,29 +293,12 @@ mod platform {
         else {
             return false;
         };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_FORMAT(0),
-                windows::core::PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-        }
-        .is_ok();
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) }.is_ok();
         unsafe {
             let _ = CloseHandle(handle);
         }
-        if !ok {
-            return false;
-        }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
-        let stem = Path::new(&path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        stem.eq_ignore_ascii_case("deltatune")
+        ok && code == STILL_ACTIVE.0 as u32
     }
 
     /// The running service's host window, if it belongs to `pid`.
@@ -287,11 +316,16 @@ mod platform {
                 path.display()
             )
         })?;
-        if !process_is_deltatune(pid) {
+        if !process_exists(pid) {
             return Err(format!(
-                "stale PID file {}: process {} is not deltatune",
-                path.display(),
-                pid
+                "stale PID file {}: process {pid} is not running",
+                path.display()
+            ));
+        }
+        if !instance_running() {
+            return Err(format!(
+                "stale PID file {}: no running deltatune instance",
+                path.display()
             ));
         }
         let hwnd = host_window(pid).ok_or_else(|| {
@@ -309,11 +343,31 @@ mod platform {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub use platform::{acquire_instance, pidfile_path, process_is_deltatune, signal_running};
+pub use platform::{
+    acquire_instance, instance_running, pidfile_path, process_exists, signal_running,
+};
+
+/// Wait until the single-instance lock is released, polling every 50 ms.
+/// Returns `true` when the instance has exited, `false` on timeout.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn wait_for_exit(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !instance_running() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline - now;
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+    }
+}
 
 #[cfg(any(windows, target_os = "linux"))]
 fn already_running_message() -> String {
-    match read_pidfile(&pidfile_path()).filter(|pid| process_is_deltatune(*pid)) {
+    match read_pidfile(&pidfile_path()).filter(|pid| process_exists(*pid)) {
         Some(pid) => format!(
             "deltatune is already running (pid {pid}); use --toggle, --reload or --set to control it"
         ),
@@ -415,12 +469,13 @@ mod tests {
         let dir = temp_dir("signal");
         let path = dir.join("missing.pid");
         assert!(signal_running(&path, RunningSignal::Toggle).is_err());
-        // Current test binary is not named "deltatune", so the pid is stale.
+        // The test binary exists, but it does not hold the instance lock.
         write_pidfile(&path, std::process::id()).unwrap();
         let err = signal_running(&path, RunningSignal::Reload).unwrap_err();
         assert!(err.contains("stale PID file"), "{err}");
-        assert!(!process_is_deltatune(0));
-        assert!(!process_is_deltatune(u32::MAX));
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(0));
+        assert!(!process_exists(u32::MAX));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

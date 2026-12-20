@@ -65,6 +65,8 @@ pub struct Cli {
     pub toggle: bool,
     pub reload: bool,
     pub quit: bool,
+    pub install_startup: bool,
+    pub uninstall_startup: bool,
     pub all_screens: bool,
     pub detach: bool,
     overrides: Vec<Override>,
@@ -82,6 +84,8 @@ pub enum Action {
     Toggle,
     Reload,
     Quit,
+    InstallStartup,
+    UninstallStartup,
     Run,
 }
 
@@ -107,6 +111,10 @@ impl Cli {
             Action::Reload
         } else if self.quit {
             Action::Quit
+        } else if self.install_startup {
+            Action::InstallStartup
+        } else if self.uninstall_startup {
+            Action::UninstallStartup
         } else {
             Action::Run
         }
@@ -322,6 +330,8 @@ impl Cli {
                 "--toggle" => cli.toggle = true,
                 "--reload" => cli.reload = true,
                 "--quit" => cli.quit = true,
+                "--install-startup" => cli.install_startup = true,
+                "--uninstall-startup" => cli.uninstall_startup = true,
                 "--all-screens" => cli.all_screens = true,
                 "--detach" => cli.detach = true,
                 "-c" | "--config" => cli.config = Some(PathBuf::from(next(&arg)?)),
@@ -514,7 +524,9 @@ Other:\n  \
   --doctor                 check display backend, media sessions, fonts and config\n  \
   --toggle                 ask the running service to hide/show the overlay\n  \
   --reload                 ask the running service to reload the config\n  \
-  --quit                   ask the running service to exit\n  \
+  --quit                   ask the running service to exit and wait until it stops\n  \
+  --install-startup        start the overlay automatically at login\n  \
+  --uninstall-startup      remove the login startup entry\n  \
   --detach                 run the overlay in the background, detached from the terminal\n                           (log: deltatune.log next to the PID file)\n  \
   --all-screens            accepted for compatibility (all outputs by default)\n  \
   -h, --help               show this help\n  \
@@ -639,6 +651,9 @@ mod tests {
             "--doctor",
             "--toggle",
             "--reload",
+            "--quit",
+            "--install-startup",
+            "--uninstall-startup",
             "--detach",
         ]))
         .unwrap();
@@ -692,11 +707,46 @@ mod tests {
             Action::Reload
         );
         assert_eq!(
+            Cli::parse_from(args(&["--quit", "--install-startup"]))
+                .unwrap()
+                .action(),
+            Action::Quit
+        );
+        assert_eq!(
+            Cli::parse_from(args(&["--install-startup", "--uninstall-startup"]))
+                .unwrap()
+                .action(),
+            Action::InstallStartup
+        );
+        assert_eq!(
+            Cli::parse_from(args(&["--uninstall-startup", "--set"]))
+                .unwrap()
+                .action(),
+            Action::UninstallStartup
+        );
+        assert_eq!(
             Cli::parse_from(args(&["--set", "--save"]))
                 .unwrap()
                 .action(),
             Action::Run
         );
+    }
+
+    #[test]
+    fn parses_startup_flags() {
+        let install = Cli::parse_from(args(&["--install-startup"])).unwrap();
+        assert!(install.install_startup);
+        assert!(!install.uninstall_startup);
+        assert_eq!(install.action(), Action::InstallStartup);
+
+        let uninstall = Cli::parse_from(args(&["--uninstall-startup"])).unwrap();
+        assert!(!uninstall.install_startup);
+        assert!(uninstall.uninstall_startup);
+        assert_eq!(uninstall.action(), Action::UninstallStartup);
+
+        let plain = Cli::parse_from(args(&["--detach"])).unwrap();
+        assert!(!plain.install_startup);
+        assert!(!plain.uninstall_startup);
     }
 
     #[test]
