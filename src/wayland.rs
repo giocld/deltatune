@@ -4,7 +4,7 @@ use crate::control;
 use crate::display::{Display, MediaInfo, PlaybackStatus};
 use crate::font::Fonts;
 use crate::mpris;
-use crate::render;
+use crate::render::{self, LayoutSize};
 use crate::theme;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
@@ -38,7 +38,7 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
