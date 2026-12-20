@@ -403,6 +403,9 @@ pub struct Settings {
     pub show_artist_name: bool,
     #[serde(rename = "ShowPlaybackStatus")]
     pub show_playback_status: bool,
+    /// Windows only: show the notification-area tray icon.
+    #[serde(rename = "TrayIcon")]
+    pub tray_icon: bool,
     #[serde(rename = "HideAutomatically")]
     pub hide_automatically: Option<f32>,
     #[serde(rename = "TextColor")]
@@ -441,6 +444,7 @@ impl Default for Settings {
             max_width: 0.92,
             show_artist_name: true,
             show_playback_status: false,
+            tray_icon: true,
             hide_automatically: Some(5.0),
             text_color: ColorSpec::Rgba(Rgba::WHITE),
             outline: Outline::default(),
@@ -750,5 +754,32 @@ mod tests {
         assert_eq!(back.accent, s.accent);
         assert_eq!(back.hide_automatically, None);
         assert_eq!(back.format, "{player}: {title}");
+    }
+
+    #[test]
+    fn tray_icon_defaults_true_when_missing() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.tray_icon);
+        assert!(Settings::default().tray_icon);
+        let s: Settings = serde_json::from_str(r#"{"Theme":"dracula"}"#).unwrap();
+        assert!(s.tray_icon);
+    }
+
+    #[test]
+    fn tray_icon_false_round_trips_save_load() {
+        let dir = std::env::temp_dir().join(format!("deltatune-tray-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Settings.json");
+        let s = Settings {
+            tray_icon: false,
+            ..Settings::default()
+        };
+        let json = s.to_json_pretty().unwrap();
+        assert!(json.contains("\"TrayIcon\": false"), "{json}");
+        s.save_atomic(&path).unwrap();
+        let (back, _) = Settings::load(&path).unwrap();
+        assert!(!back.tray_icon);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

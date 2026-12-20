@@ -121,6 +121,7 @@ fn print_show(settings: &Settings, path: &Path) {
     }
     println!("ShowArtistName: {}", settings.show_artist_name);
     println!("ShowPlaybackStatus: {}", settings.show_playback_status);
+    println!("TrayIcon: {} (Windows only)", settings.tray_icon);
     match settings.hide_automatically {
         Some(secs) => println!("HideAutomatically: {secs} s"),
         None => println!("HideAutomatically: never"),
@@ -537,6 +538,23 @@ fn spawn_detached() -> i32 {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // CreateProcess inherits every inheritable handle, including this
+        // process's own stdout/stderr pipe. The long-lived child would then
+        // keep a caller's pipe open, so `$(deltatune --detach)` would hang
+        // until the overlay exits. Our std handles are not needed by the child.
+        use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
+        use windows::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if let Ok(handle) = unsafe { GetStdHandle(which) } {
+                if !handle.is_invalid() {
+                    let _ = unsafe {
+                        SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))
+                    };
+                }
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     {
