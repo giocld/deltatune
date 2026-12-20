@@ -1,0 +1,887 @@
+use crate::cli::Cli;
+use crate::config::Settings;
+use crate::control::{self, PidFile};
+use crate::display::{Display, MediaInfo};
+use crate::font::Fonts;
+use crate::render;
+use crate::smtc;
+use crate::theme;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::path::PathBuf;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::System::Console::{
+    FreeConsole, GetConsoleProcessList, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT,
+    CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const OVERLAY_CLASS: PCWSTR = w!("DeltaTuneOverlay");
+
+const TIMER_ANIM: usize = 1;
+const TIMER_POLL: usize = 2;
+const POLL_INTERVAL_MS: u32 = 250;
+
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            let _ = PostMessageW(Some(hwnd), control::WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        x if x == control::WM_APP_RELAYOUT => LRESULT(0),
+        // `taskkill` without /F, or a shutdown helper, asks politely: route it
+        // through the normal exit path so the PID file is cleaned up.
+        WM_CLOSE => {
+            let _ = PostMessageW(Some(hwnd), control::WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT
+    ) {
+        let host = HOST_HWND.load(Ordering::SeqCst);
+        if host != 0 {
+            let _ = PostMessageW(
+                Some(HWND(host as *mut c_void)),
+                control::WM_APP_QUIT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            return BOOL(1);
+        }
+    }
+    BOOL(0)
+}
+
+struct Dib {
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl Dib {
+    fn new(width: i32, height: i32) -> Result<Self, String> {
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            if hdc.0.is_null() {
+                return Err("CreateCompatibleDC failed".into());
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = DeleteDC(hdc);
+                    return Err(format!("CreateDIBSection failed: {e}"));
+                }
+            };
+            let old = SelectObject(hdc, HGDIOBJ(hbmp.0));
+            Ok(Self {
+                hdc,
+                hbmp,
+                old,
+                bits: bits as *mut u8,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize)
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.hbmp.0));
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+struct OverlayWindow {
+    hwnd: HWND,
+    dib: Option<Dib>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    needs_render: bool,
+}
+
+impl Drop for OverlayWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Monitor {
+    device: String,
+    rect: RECT,
+    dpi: u32,
+}
+
+impl Monitor {
+    fn scale(&self) -> f64 {
+        self.dpi.max(48) as f64 / 96.0
+    }
+
+    fn logical_size(&self) -> (f64, f64) {
+        let s = self.scale();
+        (
+            (self.rect.right - self.rect.left) as f64 / s,
+            (self.rect.bottom - self.rect.top) as f64 / s,
+        )
+    }
+}
+
+struct EnumMonitorsData {
+    monitors: Vec<Monitor>,
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _lprect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let data = &mut *(lparam.0 as *mut EnumMonitorsData);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+        return BOOL(1);
+    }
+    let len = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    let device = String::from_utf16_lossy(&info.szDevice[..len]);
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let dpi = if dpi_x >= 48 { dpi_x } else { 96 };
+    data.monitors.push(Monitor {
+        device,
+        rect: info.monitorInfo.rcMonitor,
+        dpi,
+    });
+    BOOL(1)
+}
+
+fn enumerate_monitors() -> Vec<Monitor> {
+    let mut data = EnumMonitorsData {
+        monitors: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_proc),
+            LPARAM(&mut data as *mut _ as isize),
+        );
+    }
+    data.monitors
+}
+
+fn monitor_matches(monitor: &Monitor, name: &str) -> bool {
+    let name = name.trim();
+    if monitor.device.eq_ignore_ascii_case(name) {
+        return true;
+    }
+    let tail = monitor
+        .device
+        .rsplit('\\')
+        .next()
+        .unwrap_or(&monitor.device);
+    let trimmed = name
+        .trim_start_matches("\\\\.\\")
+        .trim_start_matches("//./");
+    tail.eq_ignore_ascii_case(trimmed)
+}
+
+struct App {
+    host: HWND,
+    hinstance: HINSTANCE,
+    windows: HashMap<String, OverlayWindow>,
+    settings: Settings,
+    cli: Cli,
+    fonts: Fonts,
+    display: Display,
+    config_path: PathBuf,
+    config_raw: String,
+    last_bad_raw: Option<String>,
+    prefs: smtc::SharedPrefs,
+    worker_wake: std::sync::mpsc::Sender<()>,
+    events_rx: async_channel::Receiver<smtc::BackendEvent>,
+    last_advance: Instant,
+    dirty: bool,
+    quit: bool,
+}
+
+impl App {
+    fn advance_to(&mut self, now: Instant) {
+        let dt = now
+            .saturating_duration_since(self.last_advance)
+            .as_secs_f64();
+        self.last_advance = now;
+        if dt > 0.0 && self.display.tick(dt, &self.settings) {
+            self.dirty = true;
+        }
+    }
+
+    fn on_media(&mut self, media: Option<MediaInfo>) {
+        self.advance_to(Instant::now());
+        if self.display.on_media(media, &self.settings, &self.fonts) {
+            self.dirty = true;
+        }
+    }
+
+    fn on_progress(&mut self, info: smtc::ProgressInfo) {
+        self.advance_to(Instant::now());
+        if self.display.update_progress(
+            &info.player,
+            info.position_us,
+            info.duration_us,
+            info.playback_rate,
+            &self.settings,
+            &self.fonts,
+        ) {
+            self.dirty = true;
+        }
+    }
+
+    fn push_prefs(&self) {
+        {
+            let mut prefs = self.prefs.lock().unwrap();
+            prefs.preferred = self.settings.preferred_players.clone();
+            prefs.ignore = self.settings.ignore_players.clone();
+        }
+        let _ = self.worker_wake.send(());
+    }
+
+    fn reload_palette(&mut self) {
+        let old = self.settings.stylix_palette;
+        self.settings.refresh_stylix();
+        if self.settings.stylix_palette != old {
+            if self
+                .display
+                .refresh_for_settings(&self.settings, &self.fonts)
+            {
+                self.dirty = true;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn reload_settings(&mut self) {
+        let Ok(raw) = std::fs::read_to_string(&self.config_path) else {
+            return;
+        };
+        if raw == self.config_raw {
+            return;
+        }
+        match serde_json::from_str::<Settings>(&raw) {
+            Ok(mut settings) => {
+                settings.normalize();
+                self.cli.apply_overrides(&mut settings);
+                self.settings = settings;
+                self.config_raw = raw;
+                self.last_bad_raw = None;
+                self.push_prefs();
+                if self
+                    .display
+                    .refresh_for_settings(&self.settings, &self.fonts)
+                {
+                    self.dirty = true;
+                }
+                self.dirty = true;
+            }
+            Err(e) => {
+                if self.last_bad_raw.as_deref() != Some(raw.as_str()) {
+                    eprintln!("deltatune: ignoring invalid settings: {e}");
+                    self.last_bad_raw = Some(raw);
+                }
+            }
+        }
+    }
+
+    fn poll_config(&mut self) {
+        if theme::is_stylix(&self.settings.theme) {
+            self.reload_palette();
+        }
+        self.reload_settings();
+    }
+
+    fn toggle_visible(&mut self) {
+        self.advance_to(Instant::now());
+        let _ = self.display.toggle_visible(&self.settings, &self.fonts);
+        self.dirty = true;
+    }
+
+    fn position_for(&self, monitor: &Monitor, width: i32, height: i32) -> (i32, i32) {
+        let scale = monitor.scale();
+        let (logical_w, logical_h) = monitor.logical_size();
+        let pos = self.settings.position;
+        let off = self.settings.offset;
+        let x = if pos.x > 0.5 {
+            let edge = (logical_w * pos.x as f64 + off.x as f64).round();
+            let margin = logical_w - edge;
+            monitor.rect.right - (margin * scale).round() as i32 - width
+        } else {
+            let edge = (logical_w * pos.x as f64 + off.x as f64).round();
+            monitor.rect.left + (edge * scale).round() as i32
+        };
+        let y = if pos.y > 0.5 {
+            let edge = (logical_h * pos.y as f64 + off.y as f64).round();
+            let margin = logical_h - edge;
+            monitor.rect.bottom - (margin * scale).round() as i32 - height
+        } else {
+            let edge = (logical_h * pos.y as f64 + off.y as f64).round();
+            monitor.rect.top + (edge * scale).round() as i32
+        };
+        (x, y)
+    }
+
+    fn sync_surfaces(&mut self) {
+        if !self.display.is_visible() {
+            self.windows.clear();
+            self.dirty = false;
+            return;
+        }
+        let monitors = enumerate_monitors();
+        let screen = self.settings.screen_name.clone();
+        let selected: Vec<Monitor> = monitors
+            .into_iter()
+            .filter(|m| screen.is_empty() || monitor_matches(m, &screen))
+            .collect();
+        if selected.is_empty() {
+            self.windows.clear();
+            self.dirty = false;
+            return;
+        }
+        let min_logical_w = selected
+            .iter()
+            .map(|m| m.logical_size().0.floor() as i32)
+            .min();
+        let limit = render::max_text_width(&self.settings, min_logical_w);
+        if self
+            .display
+            .set_max_text_width(limit, &self.settings, &self.fonts)
+        {
+            self.dirty = true;
+        }
+        let desired = render::logical_size(&self.display, &self.settings, &self.fonts);
+        let eligible: HashSet<String> = selected.iter().map(|m| m.device.clone()).collect();
+        self.windows.retain(|id, _| eligible.contains(id));
+
+        let global_dirty = self.dirty;
+        for monitor in &selected {
+            let scale = monitor.scale();
+            let width = ((desired.width as f64 * scale).ceil() as i32).max(1);
+            let height = ((desired.height as f64 * scale).ceil() as i32).max(1);
+            let (x, y) = self.position_for(monitor, width, height);
+
+            if !self.windows.contains_key(&monitor.device) {
+                match create_overlay_window(self.hinstance, x, y, width, height) {
+                    Ok(hwnd) => {
+                        self.windows.insert(
+                            monitor.device.clone(),
+                            OverlayWindow {
+                                hwnd,
+                                dib: None,
+                                x,
+                                y,
+                                width,
+                                height,
+                                needs_render: true,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("deltatune: failed to create overlay window: {e}");
+                        continue;
+                    }
+                }
+            }
+
+            let display = &self.display;
+            let settings = &self.settings;
+            let fonts = &self.fonts;
+            let Some(window) = self.windows.get_mut(&monitor.device) else {
+                continue;
+            };
+            if window.x != x || window.y != y || window.width != width || window.height != height {
+                if window.width != width || window.height != height {
+                    window.dib = None;
+                }
+                window.x = x;
+                window.y = y;
+                window.width = width;
+                window.height = height;
+                unsafe {
+                    let _ = SetWindowPos(
+                        window.hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                window.needs_render = true;
+            }
+            if global_dirty {
+                window.needs_render = true;
+            }
+            if !window.needs_render {
+                continue;
+            }
+            if window.dib.is_none() {
+                match Dib::new(width, height) {
+                    Ok(dib) => window.dib = Some(dib),
+                    Err(e) => {
+                        eprintln!("deltatune: {e}");
+                        continue;
+                    }
+                }
+            }
+            let Some(dib) = window.dib.as_mut() else {
+                continue;
+            };
+            render::render(
+                dib.pixels_mut(),
+                width as u32,
+                height as u32,
+                display,
+                settings,
+                fonts,
+                scale,
+            );
+            match update_layered(window.hwnd, dib, x, y) {
+                Ok(()) => window.needs_render = false,
+                Err(e) => eprintln!("deltatune: UpdateLayeredWindow failed: {e}"),
+            }
+        }
+        self.dirty = false;
+    }
+
+    fn rearm_timer(&mut self) {
+        // Deadlines are relative to the last animation advance, which may be
+        // older than "now" if unrelated messages woke the loop since then.
+        let stale = self.last_advance.elapsed().as_secs_f64();
+        let ms = self
+            .display
+            .next_deadline(&self.settings)
+            .map(|secs| (((secs - stale) * 1000.0).ceil() as i64).clamp(1, 60_000) as u32);
+        unsafe {
+            match ms {
+                Some(ms) => {
+                    SetTimer(Some(self.host), TIMER_ANIM, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.host), TIMER_ANIM);
+                }
+            }
+        }
+    }
+
+    fn handle_message(&mut self, msg: &MSG) {
+        let now = Instant::now();
+        match msg.message {
+            WM_TIMER => {
+                self.advance_to(now);
+                let id = msg.wParam.0;
+                if id == TIMER_POLL {
+                    self.poll_config();
+                }
+            }
+            x if x == control::WM_APP_MEDIA => {
+                self.advance_to(now);
+                while let Ok(event) = self.events_rx.try_recv() {
+                    match event {
+                        smtc::BackendEvent::Media(media) => self.on_media(media),
+                        smtc::BackendEvent::Progress(info) => self.on_progress(info),
+                    }
+                }
+            }
+            x if x == control::WM_APP_RELAYOUT => {
+                self.dirty = true;
+            }
+            x if x == control::WM_APP_TOGGLE && msg.hwnd == self.host => {
+                self.toggle_visible();
+            }
+            x if x == control::WM_APP_RELOAD && msg.hwnd == self.host => {
+                self.advance_to(now);
+                self.config_raw.clear();
+                self.reload_settings();
+                if theme::is_stylix(&self.settings.theme) {
+                    self.reload_palette();
+                }
+            }
+            x if x == control::WM_APP_QUIT && msg.hwnd == self.host => {
+                self.quit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn register_window_classes(hinstance: HINSTANCE) -> Result<(), String> {
+    for class_name in [control::HOST_CLASS, OVERLAY_CLASS] {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: Default::default(),
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: Default::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: class_name,
+            hIconSm: Default::default(),
+        };
+        let atom = unsafe { RegisterClassExW(&wc) };
+        if atom == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(1410) {
+                return Err(format!("RegisterClassExW failed: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_overlay_window(
+    hinstance: HINSTANCE,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<HWND, String> {
+    let ex_style =
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            OVERLAY_CLASS,
+            w!("DeltaTune"),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    Ok(hwnd)
+}
+
+fn update_layered(hwnd: HWND, dib: &Dib, x: i32, y: i32) -> Result<(), String> {
+    unsafe {
+        let screen = GetDC(None);
+        let dst = POINT { x, y };
+        let size = SIZE {
+            cx: dib.width,
+            cy: dib.height,
+        };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let result = UpdateLayeredWindow(
+            hwnd,
+            Some(screen),
+            Some(&dst),
+            Some(&size),
+            Some(dib.hdc),
+            Some(&src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        let _ = ReleaseDC(None, screen);
+        result.map_err(|e| e.to_string())
+    }
+}
+
+/// Detach from the console if nobody else uses it, i.e. when the overlay was
+/// started from Explorer, a shortcut or the Startup folder rather than from a
+/// terminal. Without this, a console window would sit open next to the
+/// overlay and closing it would kill the service. Use --detach to background
+/// the overlay from a terminal.
+pub fn hide_own_console() {
+    let mut pids = [0u32; 2];
+    let count = unsafe { GetConsoleProcessList(&mut pids) };
+    if count == 1 {
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
+}
+
+fn set_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub fn doctor_platform(settings: &Settings) -> bool {
+    set_dpi_awareness();
+    let mut failed = false;
+    if theme::is_stylix(&settings.theme) {
+        if settings.stylix_palette.is_some() {
+            let location = theme::stylix_palette_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(unknown path)".to_string());
+            println!("[ok] stylix palette: found at {location}");
+        } else {
+            println!("[warn] stylix palette: not found, falling back to solitude");
+        }
+    }
+
+    let monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        println!("[warn] displays: no monitors reported");
+    } else {
+        for m in &monitors {
+            println!(
+                "[ok] display {}: {}x{} at {} DPI",
+                m.device,
+                m.rect.right - m.rect.left,
+                m.rect.bottom - m.rect.top,
+                m.dpi
+            );
+        }
+    }
+
+    match smtc::list_players() {
+        Ok(players) => {
+            if players.is_empty() {
+                println!("[warn] SMTC: available, no media sessions");
+            } else {
+                println!("[ok] SMTC: sessions: {}", players.join(", "));
+            }
+        }
+        Err(e) => {
+            println!("[fail] SMTC: {e}");
+            failed = true;
+        }
+    }
+    failed
+}
+
+pub fn run(
+    cli: Cli,
+    config_path: PathBuf,
+    settings: Settings,
+    config_raw: String,
+    _config_name: std::ffi::OsString,
+    fonts: Fonts,
+) -> i32 {
+    set_dpi_awareness();
+
+    let hmodule: HMODULE = match unsafe { GetModuleHandleW(None) } {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("deltatune: GetModuleHandleW failed: {e}");
+            return 1;
+        }
+    };
+    let hinstance = HINSTANCE(hmodule.0);
+    if let Err(e) = register_window_classes(hinstance) {
+        eprintln!("deltatune: {e}");
+        return 1;
+    }
+
+    let host = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            control::HOST_CLASS,
+            w!("DeltaTune"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("deltatune: failed to create host window: {e}");
+            return 1;
+        }
+    };
+    HOST_HWND.store(host.0 as isize, Ordering::SeqCst);
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
+
+    let prefs = smtc::new_prefs_handle();
+    {
+        let mut p = prefs.lock().unwrap();
+        p.preferred = settings.preferred_players.clone();
+        p.ignore = settings.ignore_players.clone();
+    }
+    let (events_tx, events_rx) = async_channel::unbounded::<smtc::BackendEvent>();
+    let host_raw = host.0 as isize;
+    let wake = Arc::new(move || unsafe {
+        let _ = PostMessageW(
+            Some(HWND(host_raw as *mut c_void)),
+            control::WM_APP_MEDIA,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    });
+    let worker_wake = smtc::spawn(prefs.clone(), events_tx, wake);
+
+    let mut app = App {
+        host,
+        hinstance,
+        windows: HashMap::new(),
+        settings,
+        cli,
+        fonts,
+        display: Display::new(),
+        config_path,
+        config_raw,
+        last_bad_raw: None,
+        prefs,
+        worker_wake,
+        events_rx,
+        last_advance: Instant::now(),
+        dirty: true,
+        quit: false,
+    };
+
+    unsafe {
+        SetTimer(Some(host), TIMER_POLL, POLL_INTERVAL_MS, None);
+    }
+
+    let pidfile = match PidFile::create(control::pidfile_path()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "deltatune: failed to write PID file {}: {e}",
+                control::pidfile_path().display()
+            );
+            return 1;
+        }
+    };
+
+    unsafe {
+        let _ = ShowWindow(host, SW_HIDE);
+    }
+    loop {
+        if app.dirty {
+            app.sync_surfaces();
+        }
+        if app.quit {
+            break;
+        }
+        app.rearm_timer();
+        let mut msg = MSG::default();
+        // 0 = WM_QUIT, -1 = error; either way the loop is over.
+        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            break;
+        }
+        app.handle_message(&msg);
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    app.windows.clear();
+    drop(app);
+    pidfile.cleanup();
+    drop(pidfile);
+    unsafe {
+        let _ = KillTimer(Some(host), TIMER_ANIM);
+        let _ = KillTimer(Some(host), TIMER_POLL);
+        let _ = DestroyWindow(host);
+    }
+    HOST_HWND.store(0, Ordering::SeqCst);
+    0
+}
