@@ -1,35 +1,28 @@
+#[cfg(not(windows))]
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub const PID_FILENAME: &str = "deltatune.pid";
 
+#[cfg(windows)]
+pub use platform::{
+    HOST_CLASS, WM_APP_MEDIA, WM_APP_QUIT, WM_APP_RELAYOUT, WM_APP_RELOAD, WM_APP_TOGGLE,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunningSignal {
     Toggle,
     Reload,
+    Quit,
 }
 
-impl RunningSignal {
-    fn signal(self) -> i32 {
-        match self {
-            RunningSignal::Toggle => libc::SIGUSR2,
-            RunningSignal::Reload => libc::SIGUSR1,
-        }
-    }
-}
-
+#[cfg(not(windows))]
 pub fn pidfile_path_from(runtime_dir: Option<&OsStr>, uid: u32) -> PathBuf {
     match runtime_dir {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(PID_FILENAME),
         _ => PathBuf::from(format!("/tmp/deltatune-{uid}.pid")),
     }
-}
-
-pub fn pidfile_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    let uid = unsafe { libc::getuid() };
-    pidfile_path_from(runtime.as_deref(), uid)
 }
 
 pub fn write_pidfile(path: &Path, pid: u32) -> io::Result<()> {
@@ -98,45 +91,235 @@ impl Drop for PidFile {
     }
 }
 
-pub fn process_is_deltatune(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+
+    impl RunningSignal {
+        fn signal(self) -> i32 {
+            match self {
+                RunningSignal::Toggle => libc::SIGUSR2,
+                RunningSignal::Reload => libc::SIGUSR1,
+                RunningSignal::Quit => libc::SIGTERM,
+            }
+        }
     }
-    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-        Ok(comm) => comm.trim() == "deltatune",
-        Err(_) => false,
+
+    pub fn pidfile_path() -> PathBuf {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let uid = unsafe { libc::getuid() };
+        pidfile_path_from(runtime.as_deref(), uid)
+    }
+
+    /// Held for the lifetime of the overlay service; the kernel drops the
+    /// `flock` when the process exits, even if it crashes.
+    pub struct InstanceGuard {
+        _file: std::fs::File,
+    }
+
+    /// Take the single-instance lock, or report the PID that already holds it.
+    pub fn acquire_instance() -> Result<InstanceGuard, String> {
+        use std::os::fd::AsRawFd;
+        let mut path = pidfile_path().into_os_string();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("cannot open lock file {}: {e}", path.display()))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(already_running_message());
+        }
+        Ok(InstanceGuard { _file: file })
+    }
+
+    pub fn process_is_deltatune(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            Ok(comm) => comm.trim() == "deltatune",
+            Err(_) => false,
+        }
+    }
+
+    fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+        }
+        let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn signal_running(path: &Path, kind: RunningSignal) -> Result<u32, String> {
+        let pid = read_pidfile(path).ok_or_else(|| {
+            format!(
+                "no running deltatune instance (no valid PID file at {})",
+                path.display()
+            )
+        })?;
+        if !process_is_deltatune(pid) {
+            return Err(format!(
+                "stale PID file {}: process {} is not deltatune",
+                path.display(),
+                pid
+            ));
+        }
+        send_signal(pid, kind.signal())
+            .map_err(|e| format!("failed to signal deltatune process {pid}: {e}"))?;
+        Ok(pid)
     }
 }
 
-fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
-    if pid == 0 || pid > i32::MAX as u32 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM,
+    };
+    use windows::Win32::System::Threading::{
+        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+    };
+
+    /// Window class of the hidden host window that receives control messages.
+    pub const HOST_CLASS: PCWSTR = w!("DeltaTuneHost");
+    /// Per-session mutex that keeps a second overlay service from starting.
+    const INSTANCE_MUTEX: PCWSTR = w!("Local\\DeltaTune.SingleInstance");
+
+    pub const WM_APP_MEDIA: u32 = WM_APP + 1;
+    pub const WM_APP_RELAYOUT: u32 = WM_APP + 2;
+    pub const WM_APP_TOGGLE: u32 = WM_APP + 3;
+    pub const WM_APP_RELOAD: u32 = WM_APP + 4;
+    pub const WM_APP_QUIT: u32 = WM_APP + 5;
+
+    /// Held for the lifetime of the overlay service. Windows releases the
+    /// mutex when the process exits, even if it crashes.
+    pub struct InstanceGuard(HANDLE);
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+
+    /// Take the single-instance mutex, or report the PID that already holds it.
+    pub fn acquire_instance() -> Result<InstanceGuard, String> {
+        let handle = unsafe { CreateMutexW(None, false, INSTANCE_MUTEX) }
+            .map_err(|e| format!("cannot create instance mutex: {e}"))?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(already_running_message());
+        }
+        Ok(InstanceGuard(handle))
+    }
+
+    pub fn pidfile_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(dir).join("deltatune").join(PID_FILENAME);
+        }
+        std::env::temp_dir().join(PID_FILENAME)
+    }
+
+    pub fn process_is_deltatune(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok();
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        stem.eq_ignore_ascii_case("deltatune")
+    }
+
+    /// The running service's host window, if it belongs to `pid`.
+    fn host_window(pid: u32) -> Option<HWND> {
+        let hwnd = unsafe { FindWindowW(HOST_CLASS, PCWSTR::null()) }.ok()?;
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        (owner == pid).then_some(hwnd)
+    }
+
+    pub fn signal_running(path: &Path, kind: RunningSignal) -> Result<u32, String> {
+        let pid = read_pidfile(path).ok_or_else(|| {
+            format!(
+                "no running deltatune instance (no valid PID file at {})",
+                path.display()
+            )
+        })?;
+        if !process_is_deltatune(pid) {
+            return Err(format!(
+                "stale PID file {}: process {} is not deltatune",
+                path.display(),
+                pid
+            ));
+        }
+        let hwnd = host_window(pid).ok_or_else(|| {
+            format!("deltatune process {pid} is running but its control window was not found")
+        })?;
+        let msg = match kind {
+            RunningSignal::Toggle => WM_APP_TOGGLE,
+            RunningSignal::Reload => WM_APP_RELOAD,
+            RunningSignal::Quit => WM_APP_QUIT,
+        };
+        unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("failed to signal deltatune process {pid}: {e}"))?;
+        Ok(pid)
     }
 }
 
-pub fn signal_running(path: &Path, kind: RunningSignal) -> Result<u32, String> {
-    let pid = read_pidfile(path).ok_or_else(|| {
-        format!(
-            "no running deltatune instance (no valid PID file at {})",
-            path.display()
-        )
-    })?;
-    if !process_is_deltatune(pid) {
-        return Err(format!(
-            "stale PID file {}: process {} is not deltatune",
-            path.display(),
-            pid
-        ));
+#[cfg(any(windows, target_os = "linux"))]
+pub use platform::{acquire_instance, pidfile_path, process_is_deltatune, signal_running};
+
+#[cfg(any(windows, target_os = "linux"))]
+fn already_running_message() -> String {
+    match read_pidfile(&pidfile_path()).filter(|pid| process_is_deltatune(*pid)) {
+        Some(pid) => format!(
+            "deltatune is already running (pid {pid}); use --toggle, --reload or --set to control it"
+        ),
+        None => "deltatune is already running; use --toggle, --reload or --set to control it"
+            .to_string(),
     }
-    send_signal(pid, kind.signal())
-        .map_err(|e| format!("failed to signal deltatune process {pid}: {e}"))?;
-    Ok(pid)
 }
 
 #[cfg(test)]
@@ -159,6 +342,7 @@ mod tests {
         dir
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn pidfile_path_uses_runtime_dir_or_uid_fallback() {
         assert_eq!(

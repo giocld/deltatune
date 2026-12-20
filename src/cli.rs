@@ -64,7 +64,9 @@ pub struct Cli {
     pub doctor: bool,
     pub toggle: bool,
     pub reload: bool,
+    pub quit: bool,
     pub all_screens: bool,
+    pub detach: bool,
     overrides: Vec<Override>,
 }
 
@@ -79,6 +81,7 @@ pub enum Action {
     Doctor,
     Toggle,
     Reload,
+    Quit,
     Run,
 }
 
@@ -102,6 +105,8 @@ impl Cli {
             Action::Toggle
         } else if self.reload {
             Action::Reload
+        } else if self.quit {
+            Action::Quit
         } else {
             Action::Run
         }
@@ -316,7 +321,9 @@ impl Cli {
                 "--doctor" => cli.doctor = true,
                 "--toggle" => cli.toggle = true,
                 "--reload" => cli.reload = true,
+                "--quit" => cli.quit = true,
                 "--all-screens" => cli.all_screens = true,
+                "--detach" => cli.detach = true,
                 "-c" | "--config" => cli.config = Some(PathBuf::from(next(&arg)?)),
                 "--preset" => {
                     let v = parse_preset(&next(&arg)?)?;
@@ -449,7 +456,7 @@ impl Cli {
 
 pub fn print_help() {
     println!(
-        "deltatune {} — event-driven MPRIS now-playing overlay for wlr-layer-shell\n\n\
+        "deltatune {} — event-driven now-playing overlay for Wayland (Linux) and Windows\n\n\
 Usage: deltatune [options]\n\n\
 Position:\n  \
   --preset NAME            topleft, topright, bottomleft, bottomright, chapter1, chapter5\n  \
@@ -459,7 +466,7 @@ Position:\n  \
   --offset X,Y             extra pixel offset (e.g. -10,20)\n  \
   --offset-x N             extra horizontal pixel offset\n  \
   --offset-y N             extra vertical pixel offset\n  \
-  --screen NAME            monitor to show on (e.g. eDP-1); empty means all outputs\n\n\
+  --screen NAME            monitor to show on (e.g. eDP-1 on Linux, DISPLAY1 on Windows);\n                           empty means all monitors\n\n\
 Themes and accents (hot-reload while running with --set):\n  \
   --theme NAME|custom      built-in color theme, 'stylix', or custom (see --list-themes)\n  \
   --accent COLOR|none      master accent: drives text, outline and panel color\n  \
@@ -497,20 +504,22 @@ Behavior:\n  \
   --max-width F            max overlay width as fraction of output, 0 = off\n  \
   --marquee / --no-marquee opt-in scrolling for titles longer than max width\n  \
   --marquee-speed F        marquee speed in font pixels/second\n  \
-  --prefer LIST            comma-separated preferred MPRIS players\n  \
-  --ignore LIST            comma-separated MPRIS players to ignore\n\n\
+  --prefer LIST            comma-separated preferred player names\n  \
+  --ignore LIST            comma-separated player names to ignore\n\n\
 Other:\n  \
   --config PATH            use a different settings file\n  \
-  --list-players           list active MPRIS players and exit\n  \
+  --list-players           list active media players and exit (MPRIS / SMTC)\n  \
   --show                   print the resolved settings/colors and exit\n  \
   --preview                print the overlay text for the current player and exit\n  \
-  --doctor                 check Wayland, layer-shell, D-Bus, fonts and config\n  \
-  --toggle                 send SIGUSR2 to the running service (hide/show)\n  \
-  --reload                 send SIGUSR1 to the running service (reload config)\n  \
+  --doctor                 check display backend, media sessions, fonts and config\n  \
+  --toggle                 ask the running service to hide/show the overlay\n  \
+  --reload                 ask the running service to reload the config\n  \
+  --quit                   ask the running service to exit\n  \
+  --detach                 run the overlay in the background, detached from the terminal\n                           (log: deltatune.log next to the PID file)\n  \
   --all-screens            accepted for compatibility (all outputs by default)\n  \
   -h, --help               show this help\n  \
   -V, --version            show version\n\n\
-Signals: SIGUSR1 reloads the settings file, SIGUSR2 toggles the overlay.",
+Signals (Linux): SIGUSR1 reloads settings, SIGUSR2 toggles the overlay, SIGTERM quits.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -630,6 +639,7 @@ mod tests {
             "--doctor",
             "--toggle",
             "--reload",
+            "--detach",
         ]))
         .unwrap();
         assert_eq!(all.action(), Action::Help);
@@ -694,6 +704,7 @@ mod tests {
         let cli = Cli::parse_from(args(&[
             "--toggle",
             "--reload",
+            "--detach",
             "--show",
             "--preview",
             "--doctor",
@@ -701,6 +712,13 @@ mod tests {
         .unwrap();
         assert!(cli.toggle);
         assert!(cli.reload);
+        assert_eq!(
+            Cli::parse_from(args(&["--quit"])).unwrap().action(),
+            Action::Quit
+        );
+        assert!(cli.detach);
+        let colored = Cli::parse_from(args(&["--background", "red"])).unwrap();
+        assert!(!colored.detach);
         assert!(cli.show);
         assert!(cli.preview);
         assert!(cli.doctor);

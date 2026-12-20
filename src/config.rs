@@ -635,14 +635,30 @@ impl Settings {
 }
 
 pub fn default_config_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(dir).join("deltatune").join("Settings.json")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home)
-            .join(".local/share/deltatune")
-            .join("Settings.json")
-    } else {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("APPDATA") {
+            return PathBuf::from(dir).join("deltatune").join("Settings.json");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("deltatune")
+                .join("Settings.json");
+        }
         PathBuf::from("Settings.json")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
+            PathBuf::from(dir).join("deltatune").join("Settings.json")
+        } else if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home)
+                .join(".local/share/deltatune")
+                .join("Settings.json")
+        } else {
+            PathBuf::from("Settings.json")
+        }
     }
 }
 
