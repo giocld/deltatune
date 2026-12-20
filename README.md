@@ -17,6 +17,10 @@ with native MPRIS support on Linux, SMTC support on Windows, themes, and live
 `--set` updates. The Nix package and Hyprland service live in
 [giocld/nix-config](https://github.com/giocld/nix-config).
 
+<p align="center">
+  <img src="assets/overlay.png" alt="The overlay: default style on top, with the background panel enabled below" width="720">
+</p>
+
 ## Download
 
 | Platform | Download |
