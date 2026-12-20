@@ -472,7 +472,11 @@ mod tests {
         // The test binary exists, but it does not hold the instance lock.
         write_pidfile(&path, std::process::id()).unwrap();
         let err = signal_running(&path, RunningSignal::Reload).unwrap_err();
-        assert!(err.contains("stale PID file"), "{err}");
+        // A real overlay may be running on the machine running the tests; then
+        // the lock is held, but its window still does not belong to this pid.
+        if !instance_running() {
+            assert!(err.contains("stale PID file"), "{err}");
+        }
         assert!(process_exists(std::process::id()));
         assert!(!process_exists(0));
         assert!(!process_exists(u32::MAX));
