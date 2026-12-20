@@ -5,23 +5,26 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
-const LOG_FILENAME: &str = "deltatune.log";
+const PID_FILENAME: &str = "deltatune.pid";
 
 /// Log file path next to the PID file (the `--detach` log location).
+/// The log keeps the PID file's name with a `.log` extension, so the
+/// `/tmp/deltatune-<uid>.pid` fallback gets a per-user `/tmp/deltatune-<uid>.log`.
 pub fn log_path_next_to_pidfile(pidfile: &Path) -> PathBuf {
-    pidfile.with_file_name(LOG_FILENAME)
+    pidfile.with_extension("log")
 }
 
-/// Default log location for the windowless launcher:
+/// Default log location for the windowless launcher, matching the PID file:
 /// `%LOCALAPPDATA%\deltatune\deltatune.log` on Windows (fallback `%TEMP%`).
 pub fn default_log_path() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(dir).join("deltatune").join(LOG_FILENAME);
+            let pidfile = PathBuf::from(dir).join("deltatune").join(PID_FILENAME);
+            return log_path_next_to_pidfile(&pidfile);
         }
     }
-    std::env::temp_dir().join(LOG_FILENAME)
+    log_path_next_to_pidfile(&std::env::temp_dir().join(PID_FILENAME))
 }
 
 /// Rotate `path` to `<path>.old` when it is larger than 1 MiB.
@@ -59,4 +62,24 @@ pub fn tail_lines(path: &Path, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_path_is_derived_from_pidfile_name() {
+        let runtime = Path::new("runtime").join("deltatune.pid");
+        assert_eq!(
+            log_path_next_to_pidfile(&runtime),
+            Path::new("runtime").join("deltatune.log")
+        );
+
+        let fallback = Path::new("tmp").join("deltatune-1000.pid");
+        assert_eq!(
+            log_path_next_to_pidfile(&fallback),
+            Path::new("tmp").join("deltatune-1000.log")
+        );
+    }
 }

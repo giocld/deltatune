@@ -914,14 +914,14 @@ pub fn run(
         Ok(c) => c,
         Err(e) => {
             eprintln!("deltatune: cannot connect to Wayland: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let (globals, mut event_queue) = match registry_queue_init::<App>(&conn) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("deltatune: Wayland registry error: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let qh = event_queue.handle();
@@ -929,21 +929,21 @@ pub fn run(
         Ok(c) => c,
         Err(e) => {
             eprintln!("deltatune: wl_compositor unavailable: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let layer_shell = match LayerShell::bind(&globals, &qh) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("deltatune: wlr-layer-shell unavailable: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let shm = match Shm::bind(&globals, &qh) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("deltatune: wl_shm unavailable: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let fractional_scale_manager =
@@ -955,7 +955,7 @@ pub fn run(
         Ok(p) => p,
         Err(e) => {
             eprintln!("deltatune: failed to create shm pool: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -963,7 +963,7 @@ pub fn run(
         Ok(l) => l,
         Err(e) => {
             eprintln!("deltatune: event loop error: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let loop_handle = event_loop.handle();
@@ -978,14 +978,14 @@ pub fn run(
         Ok(s) => s,
         Err(e) => {
             eprintln!("deltatune: signal source error: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     if let Err(e) = loop_handle.insert_source(signals, |event, _, app: &mut App| {
         app.handle_signal(event.signal());
     }) {
         eprintln!("deltatune: failed to insert signal source: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     let (inotify_owned, inotify_fd) = match make_inotify(&config_path) {
@@ -1006,7 +1006,7 @@ pub fn run(
         Ok(v) => v,
         Err(e) => {
             eprintln!("deltatune: failed to create timer: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
     let timer_source = Generic::new(timer_owned, Interest::READ, Mode::Level);
@@ -1030,7 +1030,7 @@ pub fn run(
         Ok(PostAction::Continue)
     }) {
         eprintln!("deltatune: failed to insert timer source: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     let (media_tx, media_rx) = channel::<mpris::MediaEvent>();
@@ -1043,7 +1043,7 @@ pub fn run(
         }
     }) {
         eprintln!("deltatune: failed to insert media source: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     let prefs = mpris::new_prefs_handle();
@@ -1087,12 +1087,12 @@ pub fn run(
 
     if let Err(e) = event_queue.roundtrip(&mut app) {
         eprintln!("deltatune: Wayland roundtrip failed: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     if let Err(e) = WaylandSource::new(conn.clone(), event_queue).insert(loop_handle.clone()) {
         eprintln!("deltatune: failed to insert Wayland source: {e}");
-        std::process::exit(1);
+        return 1;
     }
 
     let pid_path = control::pidfile_path();
@@ -1103,7 +1103,7 @@ pub fn run(
                 "deltatune: failed to write PID file {}: {e}",
                 pid_path.display()
             );
-            std::process::exit(1);
+            return 1;
         }
     };
 

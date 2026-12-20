@@ -38,16 +38,16 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetClassNameW,
-    GetMessageW, KillTimer, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EndMenu, GetClassNameW, GetMessageW, KillTimer, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, MSG, MSGFLT_ALLOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OVERLAY_CLASS: PCWSTR = w!("DeltaTuneOverlay");
@@ -67,18 +67,33 @@ const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 8;
 static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Control messages (bit n = WM_APP + n) that arrived while the menu was open.
 static DEFERRED_APP_MSGS: AtomicU32 = AtomicU32::new(0);
+/// Latest deferred tray toggle notification (wParam, lParam), re-posted after
+/// the menu closes. Context-menu notifications are dropped instead so the menu
+/// does not immediately reopen.
+static DEFERRED_TRAY_TOGGLE: Mutex<Option<(WPARAM, LPARAM)>> = Mutex::new(None);
 
 /// `TrackPopupMenu` dispatches posted messages straight to `wnd_proc`, so our
 /// own loop never sees them. Remember host control messages that arrive
 /// meanwhile and re-post them once the menu has closed.
-fn defer_while_menu_open(hwnd: HWND, msg: u32) -> bool {
+fn defer_while_menu_open(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
     let first = control::WM_APP_MEDIA;
     let last = control::WM_APP_QUIT;
     if !MENU_ACTIVE.load(Ordering::SeqCst)
         || hwnd.0 as isize != HOST_HWND.load(Ordering::SeqCst)
-        || !((first..=last).contains(&msg) || msg == WM_APP_TASKBAR_CREATED)
+        || !((first..=last).contains(&msg)
+            || msg == WM_APP_TASKBAR_CREATED
+            || msg == tray::WM_APP_TRAY_EVENT)
     {
         return false;
+    }
+    if msg == tray::WM_APP_TRAY_EVENT {
+        let event = (lparam.0 & 0xFFFF) as u32;
+        if tray::tray_action(event) == Some(tray::TrayEvent::Toggle) {
+            *DEFERRED_TRAY_TOGGLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((wparam, lparam));
+        }
+        return true;
     }
     DEFERRED_APP_MSGS.fetch_or(1 << (msg - WM_APP), Ordering::SeqCst);
     if msg == control::WM_APP_QUIT {
@@ -96,6 +111,15 @@ fn repost_deferred(host: HWND) {
             unsafe {
                 let _ = PostMessageW(Some(host), WM_APP + bit, WPARAM(0), LPARAM(0));
             }
+        }
+    }
+    let tray_toggle = DEFERRED_TRAY_TOGGLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((wparam, lparam)) = tray_toggle {
+        unsafe {
+            let _ = PostMessageW(Some(host), tray::WM_APP_TRAY_EVENT, wparam, lparam);
         }
     }
 }
@@ -183,7 +207,20 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        x if defer_while_menu_open(hwnd, x) => LRESULT(0),
+        WM_QUERYENDSESSION if is_host => LRESULT(1),
+        // When detached or started from the Run key there is no console, so
+        // the console control handler never fires. Windows sends this to the
+        // main thread (which is blocked inside this call, so the message loop
+        // cannot run cleanup): do the essential cleanup synchronously before
+        // the process is terminated.
+        WM_ENDSESSION if is_host => {
+            if wparam.0 != 0 {
+                tray::delete_icon_for(hwnd);
+                let _ = control::remove_pidfile_if(&control::pidfile_path(), std::process::id());
+            }
+            LRESULT(0)
+        }
+        x if defer_while_menu_open(hwnd, x, wparam, lparam) => LRESULT(0),
         x if x == control::WM_APP_RELAYOUT => LRESULT(0),
         // `taskkill` without /F, or a shutdown helper, asks politely: route it
         // through the normal exit path so the PID file is cleaned up.
@@ -383,6 +420,10 @@ fn enumerate_monitors() -> Vec<Monitor> {
         );
     }
     data.monitors
+}
+
+fn render_pending(needs_render: impl IntoIterator<Item = bool>) -> bool {
+    needs_render.into_iter().any(|pending| pending)
 }
 
 fn monitor_matches(monitor: &Monitor, name: &str) -> bool {
@@ -771,7 +812,10 @@ impl App {
                 Err(e) => eprintln!("deltatune: UpdateLayeredWindow failed: {e}"),
             }
         }
-        self.dirty = false;
+        // Keep dirty while any window still needs a render (e.g. Dib::new or
+        // UpdateLayeredWindow failed). The loop blocks in GetMessageW between
+        // attempts, so TIMER_POLL (250 ms) bounds the retry rate.
+        self.dirty = render_pending(self.windows.values().map(|w| w.needs_render));
     }
 
     fn rearm_timer(&mut self) {
@@ -852,10 +896,10 @@ impl App {
                 let event = (msg.lParam.0 & 0xFFFF) as u32;
                 let x = (msg.wParam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                match event {
-                    WM_LBUTTONUP | NIN_SELECT | tray::NIN_KEYSELECT => self.toggle_visible(),
-                    WM_CONTEXTMENU => self.show_tray_menu(x, y),
-                    _ => {}
+                match tray::tray_action(event) {
+                    Some(tray::TrayEvent::Toggle) => self.toggle_visible(),
+                    Some(tray::TrayEvent::ContextMenu) => self.show_tray_menu(x, y),
+                    None => {}
                 }
             }
             _ => {}
@@ -1089,10 +1133,16 @@ pub fn run(
         }
     };
     HOST_HWND.store(host.0 as isize, Ordering::SeqCst);
-    TASKBAR_CREATED.store(
-        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
-        Ordering::SeqCst,
-    );
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+    // Explorer broadcasts TaskbarCreated and sends tray callbacks from a
+    // lower integrity level; allow them through UIPI when running elevated.
+    unsafe {
+        if taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(host, taskbar_created, MSGFLT_ALLOW, None);
+        }
+        let _ = ChangeWindowMessageFilterEx(host, tray::WM_APP_TRAY, MSGFLT_ALLOW, None);
+    }
     reset_shutdown_signal();
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
@@ -1340,6 +1390,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn render_pending_keeps_dirty_until_all_windows_rendered() {
+        assert!(!render_pending(std::iter::empty()));
+        assert!(!render_pending([false, false]));
+        assert!(render_pending([false, true]));
+        assert!(render_pending([true, false]));
+        assert!(render_pending([true, true]));
     }
 
     #[test]

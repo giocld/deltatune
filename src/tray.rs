@@ -12,13 +12,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     GetSystemMetrics, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO,
     MF_CHECKED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_NULL,
 };
 
 /// Callback message sent to the host window for tray icon events.
@@ -39,6 +39,25 @@ const ID_OPEN_SETTINGS: u32 = 3;
 const ID_OPEN_LOG: u32 = 4;
 const ID_STARTUP: u32 = 5;
 const ID_QUIT: u32 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    Toggle,
+    ContextMenu,
+}
+
+/// Decode the `lParam` notification from a `WM_APP_TRAY_EVENT` message.
+///
+/// With `NOTIFYICON_VERSION_4`, a left click produces both `WM_LBUTTONUP` and
+/// `NIN_SELECT`; only the latter (and `NIN_KEYSELECT`) should toggle so a
+/// single click does not toggle twice.
+pub fn tray_action(event: u32) -> Option<TrayEvent> {
+    match event {
+        NIN_SELECT | NIN_KEYSELECT => Some(TrayEvent::Toggle),
+        WM_CONTEXTMENU => Some(TrayEvent::ContextMenu),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
@@ -215,6 +234,18 @@ impl Tray {
         self.added = true;
         Ok(())
     }
+}
+
+/// Remove the tray icon from `Shell_NotifyIconW` without needing the `Tray`
+/// handle (used for synchronous cleanup during `WM_ENDSESSION`).
+pub fn delete_icon_for(host: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: host,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
 }
 
 fn set_notify_version(nid: &NOTIFYICONDATAW) {
@@ -621,6 +652,16 @@ mod tests {
         }
         assert_eq!(menu_action(0), None);
         assert_eq!(menu_action(999), None);
+    }
+
+    #[test]
+    fn tray_action_decodes_notifications() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
+        assert_eq!(tray_action(WM_LBUTTONUP), None);
+        assert_eq!(tray_action(NIN_SELECT), Some(TrayEvent::Toggle));
+        assert_eq!(tray_action(NIN_KEYSELECT), Some(TrayEvent::Toggle));
+        assert_eq!(tray_action(WM_CONTEXTMENU), Some(TrayEvent::ContextMenu));
+        assert_eq!(tray_action(WM_MOUSEMOVE), None);
     }
 
     #[test]

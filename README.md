@@ -51,8 +51,10 @@ deltatune --quit        # stop it again (waits until the service has exited)
 ```
 
 `--detach` re-launches deltatune without a terminal and appends its output to
-`deltatune.log` next to the PID file; once the log exceeds 1 MiB it is rotated
-to `deltatune.log.old` at the next detach. `--detach` waits until the
+a log file next to the PID file, named after it (`$XDG_RUNTIME_DIR/deltatune.log`,
+or `/tmp/deltatune-$UID.log` for the Linux fallback; `%LOCALAPPDATA%\deltatune\deltatune.log`
+on Windows). Once the log exceeds 1 MiB it is rotated to `<log>.old` at the
+next detach. `--detach` waits until the
 background process has written its PID file and holds the single-instance
 lock, and prints the last lines of the log if the process exits during
 startup. `--quit` waits (up to 5 seconds) for the running service to release

@@ -70,6 +70,10 @@ pub struct Cli {
     pub uninstall_startup: bool,
     pub all_screens: bool,
     pub detach: bool,
+    /// Indices (into the argument list passed to `parse_from`, i.e. argv
+    /// without the program name) of `--detach` flags that were parsed as
+    /// standalone options rather than consumed as another option's value.
+    pub detach_arg_indices: Vec<usize>,
     overrides: Vec<Override>,
 }
 
@@ -313,10 +317,11 @@ impl Cli {
         I: IntoIterator<Item = String>,
     {
         let mut cli = Cli::default();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
+        let mut args = args.into_iter().enumerate();
+        while let Some((index, arg)) = args.next() {
             let mut next = |name: &str| -> Result<String, String> {
                 args.next()
+                    .map(|(_, value)| value)
                     .ok_or_else(|| format!("missing value for {name}"))
             };
             match arg.as_str() {
@@ -335,7 +340,10 @@ impl Cli {
                 "--install-startup" => cli.install_startup = true,
                 "--uninstall-startup" => cli.uninstall_startup = true,
                 "--all-screens" => cli.all_screens = true,
-                "--detach" => cli.detach = true,
+                "--detach" => {
+                    cli.detach = true;
+                    cli.detach_arg_indices.push(index);
+                }
                 "-c" | "--config" => cli.config = Some(PathBuf::from(next(&arg)?)),
                 "--preset" => {
                     let v = parse_preset(&next(&arg)?)?;
@@ -532,7 +540,7 @@ Other:\n  \
   --quit                   ask the running service to exit and wait until it stops\n  \
   --install-startup        start the overlay automatically at login\n  \
   --uninstall-startup      remove the login startup entry\n  \
-  --detach                 run the overlay in the background, detached from the terminal\n                           (log: deltatune.log next to the PID file)\n  \
+  --detach                 run the overlay in the background, detached from the terminal\n                           (log file next to the PID file)\n  \
   --all-screens            accepted for compatibility (all outputs by default)\n  \
   -h, --help               show this help\n  \
   -V, --version            show version\n\n\
@@ -777,6 +785,28 @@ mod tests {
         assert!(cli.show);
         assert!(cli.preview);
         assert!(cli.doctor);
+    }
+
+    #[test]
+    fn detach_flag_records_only_standalone_indices() {
+        let format_value = Cli::parse_from(args(&["--format", "--detach"])).unwrap();
+        assert!(!format_value.detach);
+        assert!(format_value.detach_arg_indices.is_empty());
+
+        let config_value = Cli::parse_from(args(&["-c", "--detach"])).unwrap();
+        assert!(!config_value.detach);
+        assert!(config_value.detach_arg_indices.is_empty());
+
+        let detached = Cli::parse_from(args(&["--detach", "--theme", "dracula"])).unwrap();
+        assert!(detached.detach);
+        assert_eq!(detached.detach_arg_indices, vec![0]);
+
+        let repeated = Cli::parse_from(args(&[
+            "--theme", "dracula", "--detach", "--scale", "3", "--detach",
+        ]))
+        .unwrap();
+        assert!(repeated.detach);
+        assert_eq!(repeated.detach_arg_indices, vec![2, 5]);
     }
 
     #[test]
