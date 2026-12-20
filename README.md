@@ -47,14 +47,33 @@ on the PID file directory on Linux).
 
 ```sh
 deltatune --detach      # start the overlay detached from the terminal
-deltatune --quit        # stop it again
+deltatune --quit        # stop it again (waits until the service has exited)
 ```
 
 `--detach` re-launches deltatune without a terminal and appends its output to
-`deltatune.log` next to the PID file. On Windows, an overlay started from
-Explorer, a shortcut or the Startup folder releases its console window by
-itself, so a shortcut to `deltatune.exe` in `shell:startup` is enough to start
-it at login. `taskkill /IM deltatune.exe` (without `/F`) also exits cleanly.
+`deltatune.log` next to the PID file; once the log exceeds 1 MiB it is rotated
+to `deltatune.log.old` at the next detach. `--detach` waits until the
+background process has written its PID file and holds the single-instance
+lock, and prints the last lines of the log if the process exits during
+startup. `--quit` waits (up to 5 seconds) for the running service to release
+the single-instance lock, so `deltatune --quit && deltatune --detach` works.
+
+```sh
+deltatune --install-startup     # start automatically at login
+deltatune --uninstall-startup   # remove the login startup entry
+```
+
+On Windows the build also produces `deltatunew.exe` next to `deltatune.exe`: a
+windowless launcher that starts `deltatune.exe` with the same arguments,
+`CREATE_NO_WINDOW`, and stdout/stderr redirected to
+`%LOCALAPPDATA%\deltatune\deltatune.log` (with the same 1 MiB rotation), so
+no console window flashes at login. `--install-startup` writes
+`"<dir>\deltatunew.exe"` under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `DeltaTune`); on
+Linux it writes `$XDG_CONFIG_HOME/autostart/deltatune.desktop` (fallback
+`~/.config/autostart/deltatune.desktop`) with `Exec=<path> --detach`.
+`--uninstall-startup` removes that entry. `taskkill /IM deltatune.exe`
+(without `/F`) also exits cleanly.
 
 ### Platform backends
 
@@ -107,8 +126,10 @@ Default settings paths:
   `~/.local/share/deltatune/Settings.json`.
 - Windows: `%APPDATA%\deltatune\Settings.json`.
 
-`Theme: "stylix"` reads `~/.config/stylix/palette.json` (`base05` text,
-`base00` outline/panel) and watches the file for live palette changes.
+`Theme: "stylix"` reads `~/.config/stylix/palette.json` (or
+`%USERPROFILE%\.config\stylix\palette.json` when `HOME` is unset) with
+`base05` text and `base00` outline/panel, and watches the file for live
+palette changes.
 
 ## Settings highlights
 
@@ -146,17 +167,21 @@ deltatune --preview     # print current overlay text (sample metadata if idle)
 deltatune --doctor      # check config, fonts, display backend, media sessions
 deltatune --toggle      # hide/show the running overlay
 deltatune --reload      # reload settings in the running overlay
-deltatune --quit        # stop the running overlay
+deltatune --quit        # stop the running overlay and wait for it to exit
+deltatune --install-startup   # start automatically at login
+deltatune --uninstall-startup # remove the login startup entry
 deltatune --progress --set
 deltatune --max-width 0.7 --marquee --set
 deltatune --theme stylix --set
 ```
 
-`--toggle`/`--reload`/`--quit` look up the running process via its PID file and
-then use `SIGUSR2`/`SIGUSR1`/`SIGTERM` on Linux, or post messages to the overlay's hidden host
-window on Windows. The PID file is `$XDG_RUNTIME_DIR/deltatune.pid` (fallback
-`/tmp/deltatune-$UID.pid`) on Linux and `%LOCALAPPDATA%\deltatune\deltatune.pid`
-(fallback `%TEMP%\deltatune.pid`) on Windows.
+`--toggle`/`--reload`/`--quit` look up the running process via its PID file
+and check that the process exists and holds the single-instance lock, then use
+`SIGUSR2`/`SIGUSR1`/`SIGTERM` on Linux, or post messages to the overlay's
+hidden host window on Windows. The PID file is
+`$XDG_RUNTIME_DIR/deltatune.pid` (fallback `/tmp/deltatune-$UID.pid`) on Linux
+and `%LOCALAPPDATA%\deltatune\deltatune.pid` (fallback `%TEMP%\deltatune.pid`)
+on Windows.
 
 ## Runtime behavior
 

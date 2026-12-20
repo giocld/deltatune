@@ -12,8 +12,8 @@ use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Console::{
     FreeConsole, GetConsoleProcessList, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT,
-    CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT,
+    CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -34,21 +34,61 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
+    KillTimer, PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const OVERLAY_CLASS: PCWSTR = w!("DeltaTuneOverlay");
+const OVERLAY_CLASS_NAME: &str = "DeltaTuneOverlay";
 
 const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
 const POLL_INTERVAL_MS: u32 = 250;
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn shutdown_signal() -> &'static (Mutex<bool>, Condvar) {
+    static SIGNAL: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+    SIGNAL.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn reset_shutdown_signal() {
+    let (lock, _) = shutdown_signal();
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *done = false;
+}
+
+fn mark_shutdown_complete() {
+    let (lock, cvar) = shutdown_signal();
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    *done = true;
+    cvar.notify_all();
+}
+
+fn wait_for_shutdown(timeout: Duration) {
+    let (lock, cvar) = shutdown_signal();
+    let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return;
+    }
+    let _ = cvar.wait_timeout_while(done, timeout, |done| !*done);
+}
+
+fn is_overlay_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let expected: Vec<u16> = OVERLAY_CLASS_NAME.encode_utf16().collect();
+    &buf[..len as usize] == expected.as_slice()
+}
 
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -61,11 +101,29 @@ unsafe extern "system" fn wnd_proc(
             let _ = PostMessageW(Some(hwnd), control::WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
+        WM_WINDOWPOSCHANGING => {
+            if is_overlay_window(hwnd) {
+                let pos = lparam.0 as *mut WINDOWPOS;
+                if !pos.is_null() {
+                    (*pos).hwndInsertAfter = HWND_TOPMOST;
+                    (*pos).flags &= !SWP_NOZORDER;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         x if x == control::WM_APP_RELAYOUT => LRESULT(0),
         // `taskkill` without /F, or a shutdown helper, asks politely: route it
         // through the normal exit path so the PID file is cleaned up.
         WM_CLOSE => {
-            let _ = PostMessageW(Some(hwnd), control::WM_APP_QUIT, WPARAM(0), LPARAM(0));
+            let host = HOST_HWND.load(Ordering::SeqCst);
+            if host != 0 {
+                let _ = PostMessageW(
+                    Some(HWND(host as *mut c_void)),
+                    control::WM_APP_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -73,10 +131,15 @@ unsafe extern "system" fn wnd_proc(
 }
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
-    if matches!(
+    let handle = matches!(
         ctrl_type,
-        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT
-    ) {
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    );
+    if handle {
         let host = HOST_HWND.load(Ordering::SeqCst);
         if host != 0 {
             let _ = PostMessageW(
@@ -85,6 +148,15 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
                 WPARAM(0),
                 LPARAM(0),
             );
+            // For close/logoff/shutdown Windows terminates the process as soon
+            // as the handler returns, so wait for the main loop to remove the
+            // PID file and destroy the windows before letting go.
+            if matches!(
+                ctrl_type,
+                CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+            ) {
+                wait_for_shutdown(SHUTDOWN_WAIT);
+            }
             return BOOL(1);
         }
     }
@@ -159,6 +231,7 @@ struct OverlayWindow {
     width: i32,
     height: i32,
     needs_render: bool,
+    needs_topmost: bool,
 }
 
 impl Drop for OverlayWindow {
@@ -255,10 +328,40 @@ fn monitor_matches(monitor: &Monitor, name: &str) -> bool {
     tail.eq_ignore_ascii_case(trimmed)
 }
 
+fn position_in(
+    rect: RECT,
+    scale: f64,
+    pos: (f32, f32),
+    off: (f32, f32),
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let logical_w = (rect.right - rect.left) as f64 / scale;
+    let logical_h = (rect.bottom - rect.top) as f64 / scale;
+    let x = if pos.0 > 0.5 {
+        let edge = (logical_w * pos.0 as f64 + off.0 as f64).round();
+        let margin = logical_w - edge;
+        rect.right - (margin * scale).round() as i32 - width
+    } else {
+        let edge = (logical_w * pos.0 as f64 + off.0 as f64).round();
+        rect.left + (edge * scale).round() as i32
+    };
+    let y = if pos.1 > 0.5 {
+        let edge = (logical_h * pos.1 as f64 + off.1 as f64).round();
+        let margin = logical_h - edge;
+        rect.bottom - (margin * scale).round() as i32 - height
+    } else {
+        let edge = (logical_h * pos.1 as f64 + off.1 as f64).round();
+        rect.top + (edge * scale).round() as i32
+    };
+    (x, y)
+}
+
 struct App {
     host: HWND,
     hinstance: HINSTANCE,
     windows: HashMap<String, OverlayWindow>,
+    monitors: Option<Vec<Monitor>>,
     settings: Settings,
     cli: Cli,
     fonts: Fonts,
@@ -270,6 +373,7 @@ struct App {
     worker_wake: std::sync::mpsc::Sender<()>,
     events_rx: async_channel::Receiver<smtc::BackendEvent>,
     last_advance: Instant,
+    anim_timer: Option<u32>,
     dirty: bool,
     quit: bool,
 }
@@ -341,6 +445,7 @@ impl App {
                 settings.normalize();
                 self.cli.apply_overrides(&mut settings);
                 self.settings = settings;
+                self.monitors = None;
                 self.config_raw = raw;
                 self.last_bad_raw = None;
                 self.push_prefs();
@@ -375,27 +480,16 @@ impl App {
     }
 
     fn position_for(&self, monitor: &Monitor, width: i32, height: i32) -> (i32, i32) {
-        let scale = monitor.scale();
-        let (logical_w, logical_h) = monitor.logical_size();
         let pos = self.settings.position;
         let off = self.settings.offset;
-        let x = if pos.x > 0.5 {
-            let edge = (logical_w * pos.x as f64 + off.x as f64).round();
-            let margin = logical_w - edge;
-            monitor.rect.right - (margin * scale).round() as i32 - width
-        } else {
-            let edge = (logical_w * pos.x as f64 + off.x as f64).round();
-            monitor.rect.left + (edge * scale).round() as i32
-        };
-        let y = if pos.y > 0.5 {
-            let edge = (logical_h * pos.y as f64 + off.y as f64).round();
-            let margin = logical_h - edge;
-            monitor.rect.bottom - (margin * scale).round() as i32 - height
-        } else {
-            let edge = (logical_h * pos.y as f64 + off.y as f64).round();
-            monitor.rect.top + (edge * scale).round() as i32
-        };
-        (x, y)
+        position_in(
+            monitor.rect,
+            monitor.scale(),
+            (pos.x, pos.y),
+            (off.x, off.y),
+            width,
+            height,
+        )
     }
 
     fn sync_surfaces(&mut self) {
@@ -404,11 +498,17 @@ impl App {
             self.dirty = false;
             return;
         }
-        let monitors = enumerate_monitors();
+        if self.monitors.is_none() {
+            self.monitors = Some(enumerate_monitors());
+        }
         let screen = self.settings.screen_name.clone();
-        let selected: Vec<Monitor> = monitors
-            .into_iter()
+        let selected: Vec<Monitor> = self
+            .monitors
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
             .filter(|m| screen.is_empty() || monitor_matches(m, &screen))
+            .cloned()
             .collect();
         if selected.is_empty() {
             self.windows.clear();
@@ -450,6 +550,7 @@ impl App {
                                 width,
                                 height,
                                 needs_render: true,
+                                needs_topmost: true,
                             },
                         );
                     }
@@ -514,6 +615,10 @@ impl App {
                 fonts,
                 scale,
             );
+            if window.needs_topmost {
+                assert_topmost(window.hwnd);
+                window.needs_topmost = false;
+            }
             match update_layered(window.hwnd, dib, x, y) {
                 Ok(()) => window.needs_render = false,
                 Err(e) => eprintln!("deltatune: UpdateLayeredWindow failed: {e}"),
@@ -530,15 +635,20 @@ impl App {
             .display
             .next_deadline(&self.settings)
             .map(|secs| (((secs - stale) * 1000.0).ceil() as i64).clamp(1, 60_000) as u32);
-        unsafe {
-            match ms {
-                Some(ms) => {
-                    SetTimer(Some(self.host), TIMER_ANIM, ms, None);
-                }
-                None => {
-                    let _ = KillTimer(Some(self.host), TIMER_ANIM);
+        match (self.anim_timer, ms) {
+            (Some(prev), Some(next)) if prev.abs_diff(next) <= 1 => {}
+            (_, Some(next)) => {
+                if unsafe { SetTimer(Some(self.host), TIMER_ANIM, next, None) } != 0 {
+                    self.anim_timer = Some(next);
                 }
             }
+            (Some(_), None) => {
+                unsafe {
+                    let _ = KillTimer(Some(self.host), TIMER_ANIM);
+                }
+                self.anim_timer = None;
+            }
+            (None, None) => {}
         }
     }
 
@@ -562,6 +672,7 @@ impl App {
                 }
             }
             x if x == control::WM_APP_RELAYOUT => {
+                self.monitors = None;
                 self.dirty = true;
             }
             x if x == control::WM_APP_TOGGLE && msg.hwnd == self.host => {
@@ -651,6 +762,20 @@ fn create_overlay_window(
     Ok(hwnd)
 }
 
+fn assert_topmost(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn update_layered(hwnd: HWND, dib: &Dib, x: i32, y: i32) -> Result<(), String> {
     unsafe {
         let screen = GetDC(None);
@@ -687,6 +812,7 @@ fn update_layered(hwnd: HWND, dib: &Dib, x: i32, y: i32) -> Result<(), String> {
 /// terminal. Without this, a console window would sit open next to the
 /// overlay and closing it would kill the service. Use --detach to background
 /// the overlay from a terminal.
+#[allow(dead_code)]
 pub fn hide_own_console() {
     let mut pids = [0u32; 2];
     let count = unsafe { GetConsoleProcessList(&mut pids) };
@@ -794,6 +920,7 @@ pub fn run(
         }
     };
     HOST_HWND.store(host.0 as isize, Ordering::SeqCst);
+    reset_shutdown_signal();
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
@@ -820,6 +947,7 @@ pub fn run(
         host,
         hinstance,
         windows: HashMap::new(),
+        monitors: None,
         settings,
         cli,
         fonts,
@@ -831,6 +959,7 @@ pub fn run(
         worker_wake,
         events_rx,
         last_advance: Instant::now(),
+        anim_timer: None,
         dirty: true,
         quit: false,
     };
@@ -846,6 +975,7 @@ pub fn run(
                 "deltatune: failed to write PID file {}: {e}",
                 control::pidfile_path().display()
             );
+            mark_shutdown_complete();
             return 1;
         }
     };
@@ -883,5 +1013,163 @@ pub fn run(
         let _ = DestroyWindow(host);
     }
     HOST_HWND.store(0, Ordering::SeqCst);
+    mark_shutdown_complete();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_monitor(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        dpi: u32,
+        device: &str,
+    ) -> Monitor {
+        Monitor {
+            device: device.to_string(),
+            rect: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            dpi,
+        }
+    }
+
+    fn assert_inside(rect: RECT, x: i32, y: i32, width: i32, height: i32) {
+        assert!(x >= rect.left, "x={x} < left={}", rect.left);
+        assert!(y >= rect.top, "y={y} < top={}", rect.top);
+        assert!(
+            x + width <= rect.right,
+            "right {} > {}",
+            x + width,
+            rect.right
+        );
+        assert!(
+            y + height <= rect.bottom,
+            "bottom {} > {}",
+            y + height,
+            rect.bottom
+        );
+    }
+
+    #[test]
+    fn monitor_matches_device_names() {
+        let m = test_monitor(0, 0, 1920, 1080, 96, r"\\.\DISPLAY1");
+        assert!(monitor_matches(&m, r"\\.\DISPLAY1"));
+        assert!(monitor_matches(&m, "DISPLAY1"));
+        assert!(monitor_matches(&m, "display1"));
+        assert!(monitor_matches(&m, "  display1  "));
+        assert!(!monitor_matches(&m, "DISPLAY2"));
+        assert!(!monitor_matches(&m, r"\\.\DISPLAY2"));
+        assert!(!monitor_matches(&m, ""));
+    }
+
+    #[test]
+    fn positions_on_primary_monitor() {
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (w, h) = (240, 60);
+        // 100% scale: logical size equals physical pixels.
+        let tl = position_in(rect, 1.0, (0.0, 0.0), (0.0, 0.0), w, h);
+        assert_eq!(tl, (0, 0));
+        let br = position_in(rect, 1.0, (1.0, 1.0), (0.0, 0.0), w, h);
+        assert_eq!(br, (1680, 1020));
+        assert_inside(rect, tl.0, tl.1, w, h);
+        assert_inside(rect, br.0, br.1, w, h);
+
+        // 150% scale: logical size is 1280x720, the physical window is larger.
+        let (sw, sh) = (360, 90);
+        let tl150 = position_in(rect, 1.5, (0.0, 0.0), (0.0, 0.0), sw, sh);
+        assert_eq!(tl150, (0, 0));
+        let br150 = position_in(rect, 1.5, (1.0, 1.0), (0.0, 0.0), sw, sh);
+        assert_eq!(br150, (1560, 990));
+        assert_inside(rect, tl150.0, tl150.1, sw, sh);
+        assert_inside(rect, br150.0, br150.1, sw, sh);
+        // A non-anchor position is a logical offset scaled to physical pixels.
+        let mid150 = position_in(rect, 1.5, (0.5, 0.5), (0.0, 0.0), sw, sh);
+        assert_eq!(mid150, (960, 540));
+    }
+
+    #[test]
+    fn positions_on_monitor_left_of_primary() {
+        let rect = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let (w, h) = (240, 60);
+        let tl = position_in(rect, 1.0, (0.0, 0.0), (0.0, 0.0), w, h);
+        assert_eq!(tl, (-1920, 0));
+        let br = position_in(rect, 1.0, (1.0, 1.0), (0.0, 0.0), w, h);
+        assert_eq!(br, (-240, 1020));
+        assert_inside(rect, tl.0, tl.1, w, h);
+        assert_inside(rect, br.0, br.1, w, h);
+
+        let (sw, sh) = (360, 90);
+        let tl150 = position_in(rect, 1.5, (0.0, 0.0), (0.0, 0.0), sw, sh);
+        assert_eq!(tl150, (-1920, 0));
+        let br150 = position_in(rect, 1.5, (1.0, 1.0), (0.0, 0.0), sw, sh);
+        assert_eq!(br150, (-360, 990));
+        assert_inside(rect, tl150.0, tl150.1, sw, sh);
+        assert_inside(rect, br150.0, br150.1, sw, sh);
+    }
+
+    #[test]
+    fn positioned_overlays_stay_inside_monitor() {
+        let rects = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            RECT {
+                left: 1920,
+                top: -200,
+                right: 3840,
+                bottom: 880,
+            },
+        ];
+        let positions = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.975, 0.025),
+        ];
+        for rect in rects {
+            for scale in [1.0, 1.5] {
+                let (w, h) = ((240.0 * scale) as i32, (60.0 * scale) as i32);
+                for pos in positions {
+                    let (x, y) = position_in(rect, scale, pos, (0.0, 0.0), w, h);
+                    assert_inside(rect, x, y, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn monitor_scale_uses_dpi() {
+        let normal = test_monitor(0, 0, 1920, 1080, 96, "DISPLAY1");
+        let scaled = test_monitor(0, 0, 1920, 1080, 144, "DISPLAY1");
+        assert!((normal.scale() - 1.0).abs() < f64::EPSILON);
+        assert!((scaled.scale() - 1.5).abs() < f64::EPSILON);
+    }
 }

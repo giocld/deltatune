@@ -556,6 +556,30 @@ impl Display {
         settings: &Settings,
         fonts: &Fonts,
     ) -> bool {
+        let progress_only = match (self.current.as_ref(), update.as_ref()) {
+            (Some(existing), Some(incoming)) => {
+                existing.title == incoming.title
+                    && existing.artist == incoming.artist
+                    && existing.album == incoming.album
+                    && existing.player == incoming.player
+                    && existing.status == incoming.status
+                    && existing.duration_us == incoming.duration_us
+            }
+            _ => false,
+        };
+        if progress_only {
+            if let Some(incoming) = update {
+                return self.update_progress(
+                    &incoming.player,
+                    incoming.position_us,
+                    incoming.duration_us,
+                    incoming.playback_rate,
+                    settings,
+                    fonts,
+                );
+            }
+        }
+
         let max_w = self.max_text_width;
         let old = self.current.clone().unwrap_or_default();
         let new = update.clone().unwrap_or_default();
@@ -982,6 +1006,48 @@ mod tests {
         assert_eq!(d.primary.timer, timer);
         assert!(d.primary.text.ends_with("1:05/2:00"));
         assert_eq!(d.current.as_ref().unwrap().position_us, 65_000_000);
+    }
+
+    #[test]
+    fn progress_only_media_update_preserves_marquee() {
+        let fonts = Fonts::load().unwrap();
+        let mut s = Settings {
+            format: "{title}".into(),
+            ..Settings::default()
+        };
+        s.marquee.enabled = true;
+        s.marquee.pause = 0.0;
+        s.marquee.speed = 20.0;
+        let mut m = media();
+        m.title = "A very long title that definitely overflows the overlay".into();
+        m.artist.clear();
+        m.duration_us = Some(180_000_000);
+        let mut d = Display::new();
+        let limit = fonts.measure(&m.title) * 0.4;
+        d.set_max_text_width(Some(limit), &s, &fonts);
+        d.on_media(Some(m.clone()), &s, &fonts);
+        d.tick(1.3, &s);
+        assert_eq!(d.primary.state, SlotState::Visible);
+        d.tick(0.25, &s);
+        let timer = d.primary.marquee_timer;
+        let offset = d.primary.marquee_offset;
+        assert!(timer > 0.0);
+        assert!(offset > 0.0);
+
+        let mut updated = m.clone();
+        updated.position_us = 42_000_000;
+        let dirty = d.on_media(Some(updated), &s, &fonts);
+        assert!(dirty);
+        assert_eq!(d.primary.state, SlotState::Visible);
+        assert_eq!(d.primary.marquee_timer, timer);
+        assert_eq!(d.primary.marquee_offset, offset);
+        assert_eq!(d.current.as_ref().unwrap().position_us, 42_000_000);
+
+        let mut again = m;
+        again.position_us = 42_000_000;
+        assert!(!d.on_media(Some(again), &s, &fonts));
+        assert_eq!(d.primary.marquee_timer, timer);
+        assert_eq!(d.primary.marquee_offset, offset);
     }
 
     #[test]

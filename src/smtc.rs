@@ -1,7 +1,7 @@
 use crate::display::{media_filter_passes, MediaInfo, PlaybackStatus};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -81,9 +81,39 @@ fn now_filetime_100ns() -> i64 {
     EPOCH_DIFF_100NS + (now.as_secs() as i64) * 10_000_000 + (now.subsec_nanos() as i64) / 100
 }
 
+/// Known package families (lowercase prefixes before `_`/`!`) mapped to
+/// friendly player names.
+const KNOWN_PLAYERS: &[(&str, &str)] = &[
+    ("microsoft.zunemusic", "media player"),
+    ("microsoft.zunevideo", "movies & tv"),
+    ("spotifyab.spotifymusic", "spotify"),
+    ("appleinc.applemusicwin", "apple music"),
+    ("microsoft.microsoftedge", "edge"),
+    ("msedge", "edge"),
+    ("chrome", "chrome"),
+    ("308046b0af4a39cb", "firefox"),
+    ("firefox", "firefox"),
+    ("mozilla.firefox", "firefox"),
+    ("brave", "brave"),
+    ("vlc", "vlc"),
+    ("videolan", "vlc"),
+    ("foobar2000", "foobar2000"),
+    ("aimp", "aimp"),
+    ("musicbee", "musicbee"),
+    ("tidal", "tidal"),
+    ("deezer", "deezer"),
+];
+
 /// Turn a Windows app user model id into a short, lowercase player name.
 pub fn friendly_player(aumid: &str) -> String {
     let base = aumid.split('!').next().unwrap_or(aumid);
+    let family = base.split('_').next().unwrap_or(base).to_ascii_lowercase();
+    if let Some((_, friendly)) = KNOWN_PLAYERS
+        .iter()
+        .find(|(prefix, _)| family.starts_with(prefix))
+    {
+        return (*friendly).to_string();
+    }
     let lower = base.to_ascii_lowercase();
     let without_exe = match lower.find(".exe") {
         Some(idx) => &base[..idx],
@@ -92,6 +122,32 @@ pub fn friendly_player(aumid: &str) -> String {
     let trimmed = without_exe.split('_').next().unwrap_or(without_exe);
     let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
     name.trim().to_ascii_lowercase()
+}
+
+const ASYNC_STATUS_STARTED: i32 = 0;
+const ASYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const ASYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Wait for a WinRT async operation with a bounded timeout. On timeout the
+/// operation is cancelled and `None` is returned.
+macro_rules! wait_async {
+    ($op:expr) => {{
+        let op = $op;
+        let deadline = Instant::now() + ASYNC_TIMEOUT;
+        loop {
+            match op.Status() {
+                Ok(status) if status.0 == ASYNC_STATUS_STARTED => {
+                    if Instant::now() >= deadline {
+                        let _ = op.Cancel();
+                        break None;
+                    }
+                    std::thread::sleep(ASYNC_POLL_INTERVAL);
+                }
+                Ok(_) => break op.GetResults().ok(),
+                Err(_) => break None,
+            }
+        }
+    }};
 }
 
 fn read_hstring(getter: impl FnOnce() -> windows::core::Result<windows::core::HSTRING>) -> String {
@@ -111,15 +167,10 @@ fn read_session(
     let raw_status = info.PlaybackStatus().ok()?;
     let status = if raw_status == WinStatus::Playing {
         PlaybackStatus::Playing
-    } else if raw_status == WinStatus::Paused {
+    } else if raw_status == WinStatus::Paused || raw_status == WinStatus::Changing {
         PlaybackStatus::Paused
-    } else if raw_status == WinStatus::Stopped
-        || raw_status == WinStatus::Closed
-        || raw_status == WinStatus::Opened
-    {
-        PlaybackStatus::Stopped
     } else {
-        PlaybackStatus::Playing
+        PlaybackStatus::Stopped
     };
     let playback_rate = info
         .PlaybackRate()
@@ -128,7 +179,7 @@ fn read_session(
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(1.0);
 
-    let media = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let media = wait_async!(session.TryGetMediaPropertiesAsync().ok()?)?;
     let title = read_hstring(|| media.Title());
     let artist = read_hstring(|| media.Artist());
     let album = read_hstring(|| media.AlbumTitle());
@@ -170,12 +221,42 @@ fn read_session(
     })
 }
 
-fn matches_name(snapshot: &Snapshot, needle: &str) -> bool {
-    let needle = needle.to_lowercase();
-    snapshot.aumid.to_lowercase().contains(&needle) || snapshot.player.contains(&needle)
+fn normalize_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
-fn select_best<'a>(sessions: &'a [Snapshot], prefs: &PlayerPrefs) -> Option<&'a Snapshot> {
+fn matches_name(snapshot: &Snapshot, needle: &str) -> bool {
+    let needle = normalize_name(needle);
+    if needle.is_empty() {
+        return false;
+    }
+    normalize_name(&snapshot.aumid).contains(&needle)
+        || normalize_name(&snapshot.player).contains(&needle)
+}
+
+fn same_track(a: &Option<MediaInfo>, b: &Option<MediaInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.title == b.title
+                && a.artist == b.artist
+                && a.album == b.album
+                && a.player == b.player
+                && a.status == b.status
+                && a.duration_us == b.duration_us
+        }
+        _ => false,
+    }
+}
+
+fn select_best<'a>(
+    sessions: &'a [Snapshot],
+    prefs: &PlayerPrefs,
+    current_aumid: Option<&str>,
+) -> Option<&'a Snapshot> {
     let mut best: Option<(&Snapshot, i32)> = None;
     for snapshot in sessions {
         if prefs
@@ -204,9 +285,19 @@ fn select_best<'a>(sessions: &'a [Snapshot], prefs: &PlayerPrefs) -> Option<&'a 
         let better = match best {
             None => true,
             Some((best_snapshot, best_score)) => {
-                score > best_score
-                    || (score == best_score
-                        && snapshot.aumid.as_str() > best_snapshot.aumid.as_str())
+                if score != best_score {
+                    score > best_score
+                } else {
+                    let is_current = |s: &Snapshot| {
+                        current_aumid
+                            .is_some_and(|a| !a.is_empty() && a.eq_ignore_ascii_case(&s.aumid))
+                    };
+                    match (is_current(snapshot), is_current(best_snapshot)) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => snapshot.aumid.as_str() > best_snapshot.aumid.as_str(),
+                    }
+                }
             }
         };
         if better {
@@ -217,7 +308,20 @@ fn select_best<'a>(sessions: &'a [Snapshot], prefs: &PlayerPrefs) -> Option<&'a 
 }
 
 fn request_manager() -> windows::core::Result<GlobalSystemMediaTransportControlsSessionManager> {
-    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()
+    let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?;
+    wait_async!(op).ok_or_else(|| {
+        windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "SMTC request timed out")
+    })
+}
+
+fn current_session_aumid(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<String> {
+    manager
+        .GetCurrentSession()
+        .ok()
+        .and_then(|s| s.SourceAppUserModelId().ok())
+        .map(|h| h.to_string_lossy())
 }
 
 fn collect_sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<Snapshot> {
@@ -343,12 +447,29 @@ fn worker_main(
     notify_rx: std::sync::mpsc::Receiver<()>,
 ) {
     com_init();
+    const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    let mut backoff = Duration::from_secs(1);
+    let mut failed = false;
     let manager = loop {
         match request_manager() {
-            Ok(m) => break m,
+            Ok(m) => {
+                if failed {
+                    eprintln!("deltatune: SMTC available");
+                }
+                break m;
+            }
             Err(e) => {
-                eprintln!("deltatune: SMTC unavailable: {e} (retrying)");
-                std::thread::sleep(Duration::from_secs(1));
+                if !failed {
+                    eprintln!("deltatune: SMTC unavailable: {e} (retrying)");
+                } else if backoff >= MAX_BACKOFF {
+                    eprintln!(
+                        "deltatune: SMTC unavailable: {e} (retrying every {}s)",
+                        MAX_BACKOFF.as_secs()
+                    );
+                }
+                failed = true;
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(MAX_BACKOFF);
             }
         }
     };
@@ -378,10 +499,14 @@ fn worker_main(
 
         let snapshots = collect_sessions(&manager);
         let prefs_now = prefs.lock().unwrap().clone();
-        let best = select_best(&snapshots, &prefs_now);
+        let current_aumid = current_session_aumid(&manager);
+        let best = select_best(&snapshots, &prefs_now, current_aumid.as_deref());
         let current: Option<MediaInfo> = best.map(|s| s.media());
 
-        if last_media.as_ref() != Some(&current) {
+        if !last_media
+            .as_ref()
+            .is_some_and(|last| same_track(last, &current))
+        {
             last_media = Some(current.clone());
             let _ = events_tx.send_blocking(BackendEvent::Media(current.clone()));
             wake();
@@ -440,7 +565,8 @@ pub fn current_media(prefs: &PlayerPrefs) -> Result<Option<MediaInfo>, String> {
     com_init();
     let manager = request_manager().map_err(|e| format!("SMTC unavailable: {e}"))?;
     let snapshots = collect_sessions(&manager);
-    Ok(select_best(&snapshots, prefs).map(|s| s.media()))
+    let current_aumid = current_session_aumid(&manager);
+    Ok(select_best(&snapshots, prefs, current_aumid.as_deref()).map(|s| s.media()))
 }
 
 #[cfg(test)]
@@ -455,10 +581,56 @@ mod tests {
         );
         assert_eq!(
             friendly_player("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
-            "microsoft.zunemusic"
+            "media player"
         );
+        assert_eq!(
+            friendly_player("Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo"),
+            "movies & tv"
+        );
+        assert_eq!(
+            friendly_player("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            "spotify"
+        );
+        assert_eq!(
+            friendly_player("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),
+            "apple music"
+        );
+        assert_eq!(friendly_player("MSEdge"), "edge");
+        assert_eq!(
+            friendly_player("Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge"),
+            "edge"
+        );
+        assert_eq!(friendly_player("Chrome"), "chrome");
+        assert_eq!(friendly_player("308046B0AF4A39CB"), "firefox");
+        assert_eq!(friendly_player("firefox.exe"), "firefox");
+        assert_eq!(friendly_player("Mozilla.Firefox_abc123!Firefox"), "firefox");
+        assert_eq!(
+            friendly_player("BraveSoftware.BraveBrowser_abc!Brave"),
+            "brave"
+        );
+        assert_eq!(friendly_player("vlc.exe"), "vlc");
+        assert_eq!(friendly_player("foobar2000.exe"), "foobar2000");
+        assert_eq!(friendly_player("AIMP.exe"), "aimp");
+        assert_eq!(friendly_player("MusicBee.exe"), "musicbee");
+        assert_eq!(friendly_player("TIDAL.exe"), "tidal");
+        assert_eq!(friendly_player("Deezer.exe"), "deezer");
         assert_eq!(friendly_player("C:\\Apps\\MusicApp.exe"), "musicapp");
         assert_eq!(friendly_player(""), "");
+    }
+
+    #[test]
+    fn prefs_match_friendly_and_raw_names_ignoring_spaces() {
+        let snap = snapshot(
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            PlaybackStatus::Playing,
+            "Song",
+        );
+        assert!(matches_name(&snap, "media player"));
+        assert!(matches_name(&snap, "mediaplayer"));
+        assert!(matches_name(&snap, "MEDIA PLAYER"));
+        assert!(matches_name(&snap, "microsoft.zunemusic"));
+        assert!(!matches_name(&snap, "spotify"));
+        assert!(!matches_name(&snap, ""));
     }
 
     fn snapshot(aumid: &str, status: PlaybackStatus, title: &str) -> Snapshot {
@@ -490,13 +662,19 @@ mod tests {
             ),
         ];
         let prefs = PlayerPrefs::default();
-        assert_eq!(select_best(&sessions, &prefs).unwrap().title, "Playing");
+        assert_eq!(
+            select_best(&sessions, &prefs, None).unwrap().title,
+            "Playing"
+        );
 
         let ignore = PlayerPrefs {
             ignore: vec!["chrome".into()],
             ..PlayerPrefs::default()
         };
-        assert_eq!(select_best(&sessions, &ignore).unwrap().title, "Paused");
+        assert_eq!(
+            select_best(&sessions, &ignore, None).unwrap().title,
+            "Paused"
+        );
 
         sessions[0].status = PlaybackStatus::Playing;
         sessions[0].title = "Spotify".into();
@@ -504,7 +682,52 @@ mod tests {
             preferred: vec!["spotify".into()],
             ..PlayerPrefs::default()
         };
-        assert_eq!(select_best(&sessions, &prefer).unwrap().title, "Spotify");
+        assert_eq!(
+            select_best(&sessions, &prefer, None).unwrap().title,
+            "Spotify"
+        );
+    }
+
+    #[test]
+    fn tie_break_prefers_current_session() {
+        let sessions = vec![
+            snapshot("aaa", PlaybackStatus::Playing, "A"),
+            snapshot("zzz", PlaybackStatus::Playing, "Z"),
+        ];
+        let prefs = PlayerPrefs::default();
+        assert_eq!(select_best(&sessions, &prefs, None).unwrap().title, "Z");
+        assert_eq!(
+            select_best(&sessions, &prefs, Some("aaa")).unwrap().title,
+            "A"
+        );
+        assert_eq!(
+            select_best(&sessions, &prefs, Some("other")).unwrap().title,
+            "Z"
+        );
+    }
+
+    #[test]
+    fn same_track_ignores_progress_fields() {
+        let media = snapshot("spotify", PlaybackStatus::Playing, "Song").media();
+        let mut progressed = media.clone();
+        progressed.position_us = 42_000_000;
+        progressed.playback_rate = 1.5;
+        assert!(same_track(&Some(media.clone()), &Some(progressed.clone())));
+        assert!(same_track(&None, &None));
+        assert!(!same_track(&Some(media.clone()), &None));
+        assert!(!same_track(&None, &Some(media.clone())));
+
+        let mut other = media.clone();
+        other.title = "Other".into();
+        assert!(!same_track(&Some(media.clone()), &Some(other)));
+
+        let mut paused = media.clone();
+        paused.status = PlaybackStatus::Paused;
+        assert!(!same_track(&Some(media.clone()), &Some(paused)));
+
+        let mut duration = media.clone();
+        duration.duration_us = Some(1);
+        assert!(!same_track(&Some(media), &Some(duration)));
     }
 
     #[test]
@@ -520,6 +743,6 @@ mod tests {
             position_us: 0,
             playback_rate: 1.0,
         }];
-        assert!(select_best(&sessions, &PlayerPrefs::default()).is_none());
+        assert!(select_best(&sessions, &PlayerPrefs::default(), None).is_none());
     }
 }

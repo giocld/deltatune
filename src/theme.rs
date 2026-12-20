@@ -100,10 +100,13 @@ pub fn is_stylix(name: &str) -> bool {
 }
 
 pub fn stylix_palette_path() -> Option<std::path::PathBuf> {
-    let base = if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+    let base = if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         std::path::PathBuf::from(dir)
     } else {
-        std::path::PathBuf::from(std::env::var_os("HOME")?).join(".config")
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+        std::path::PathBuf::from(home).join(".config")
     };
     Some(base.join("stylix").join("palette.json"))
 }

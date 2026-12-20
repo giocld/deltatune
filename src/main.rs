@@ -3,7 +3,9 @@ mod config;
 mod control;
 mod display;
 mod font;
+mod logfile;
 mod render;
+mod startup;
 mod theme;
 
 #[cfg(target_os = "linux")]
@@ -324,6 +326,15 @@ fn run_control(cli: &Cli) -> i32 {
     match control::signal_running(&path, kind) {
         Ok(pid) => {
             println!("deltatune: {action} running instance (pid {pid})");
+            if matches!(kind, control::RunningSignal::Quit) {
+                if !control::wait_for_exit(std::time::Duration::from_secs(5)) {
+                    eprintln!(
+                        "deltatune: timed out waiting for running instance (pid {pid}) to exit"
+                    );
+                    return 1;
+                }
+                println!("deltatune: running instance exited");
+            }
             0
         }
         Err(e) => {
@@ -389,6 +400,26 @@ fn main() {
         Action::Toggle | Action::Reload | Action::Quit => {
             std::process::exit(run_control(&cli));
         }
+        Action::InstallStartup => match startup::install() {
+            Ok(message) => {
+                println!("deltatune: {message}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("deltatune: {e}");
+                std::process::exit(1);
+            }
+        },
+        Action::UninstallStartup => match startup::uninstall() {
+            Ok(message) => {
+                println!("deltatune: {message}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("deltatune: {e}");
+                std::process::exit(1);
+            }
+        },
         Action::Run => {}
     }
 
@@ -478,6 +509,7 @@ fn main() {
 /// with output appended to `deltatune.log` next to the PID file.
 fn spawn_detached() -> i32 {
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -486,15 +518,10 @@ fn spawn_detached() -> i32 {
             return 1;
         }
     };
-    let log_path = control::pidfile_path().with_file_name("deltatune.log");
-    if let Some(dir) = log_path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path);
-    let (out, err) = match log.and_then(|f| Ok((f.try_clone()?, f))) {
+    let pid_path = control::pidfile_path();
+    let log_path = logfile::log_path_next_to_pidfile(&pid_path);
+    let (out, err) = match logfile::open_log_append(&log_path).and_then(|f| Ok((f.try_clone()?, f)))
+    {
         Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
         Err(_) => (Stdio::null(), Stdio::null()),
     };
@@ -522,18 +549,56 @@ fn spawn_detached() -> i32 {
             });
         }
     }
-    match cmd.spawn() {
-        Ok(child) => {
-            println!(
-                "deltatune: running in background (pid {}), log: {}",
-                child.id(),
-                log_path.display()
-            );
-            0
-        }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
         Err(e) => {
             eprintln!("deltatune: failed to start background process: {e}");
-            1
+            return 1;
         }
+    };
+    let child_pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if control::read_pidfile(&pid_path) == Some(child_pid) && control::instance_running() {
+            println!(
+                "deltatune: running in background (pid {child_pid}), log: {}",
+                log_path.display()
+            );
+            return 0;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                eprintln!(
+                    "deltatune: background process exited during startup ({status}), log: {}",
+                    log_path.display()
+                );
+                print_log_tail(&log_path);
+                return 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("deltatune: failed to check background process: {e}");
+                return 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!(
+                "deltatune: timed out waiting for background process (pid {child_pid}) to start, log: {}",
+                log_path.display()
+            );
+            print_log_tail(&log_path);
+            return 1;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn print_log_tail(log_path: &Path) {
+    let tail = logfile::tail_lines(log_path, 10);
+    if !tail.is_empty() {
+        eprintln!("--- last lines of {} ---", log_path.display());
+        eprintln!("{tail}");
     }
 }
