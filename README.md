@@ -1,18 +1,40 @@
-# DeltaTune (Rust)
+<p align="center">
+  <img src="assets/banner.png" alt="DeltaTune" width="640">
+</p>
 
-Event-driven now-playing overlay for Wayland compositors implementing
-`wlr-layer-shell` (Hyprland) and for Windows 10/11. One process handles every
-monitor, renders its own software framebuffer without OpenGL, and stops
-drawing and releases its surfaces/buffers while nothing is playing or after
-the auto-hide timer expires.
+<p align="center">
+  <a href="https://github.com/giocld/deltatune/releases/latest"><img src="https://img.shields.io/github/v/release/giocld/deltatune?style=flat-square" alt="release"></a>
+  <a href="https://github.com/giocld/deltatune/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/giocld/deltatune/ci.yml?branch=main&style=flat-square&label=ci" alt="ci"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/giocld/deltatune?style=flat-square" alt="license"></a>
+</p>
+
+Shows what's playing in a small pixel-font overlay in the corner of your
+screen, then gets out of the way. Works on Wayland compositors with
+`wlr-layer-shell` (Hyprland, Sway, ...) and on Windows 10/11.
 
 A Rust rewrite of [Toastworth/DeltaTune](https://github.com/Toastworth/deltatune)
-with native Wayland/Mpris support on Linux and System Media Transport Controls
-(SMTC) support on Windows, plus themes and live `--set` updates. The Nix
-package and Hyprland service integration live in
+with native MPRIS support on Linux, SMTC support on Windows, themes, and live
+`--set` updates. The Nix package and Hyprland service live in
 [giocld/nix-config](https://github.com/giocld/nix-config).
 
-## Build
+## Download
+
+| Platform | Download |
+|---|---|
+| Windows x64 | [deltatune.exe](https://github.com/giocld/deltatune/releases/latest/download/deltatune-windows-x86_64-deltatune.exe) · [deltatunew.exe](https://github.com/giocld/deltatune/releases/latest/download/deltatune-windows-x86_64-deltatunew.exe) · [both (.tar.gz)](https://github.com/giocld/deltatune/releases/latest/download/deltatune-windows-x86_64.tar.gz) |
+| Linux x64 | [deltatune](https://github.com/giocld/deltatune/releases/latest/download/deltatune-linux-x86_64-deltatune) · [.tar.gz](https://github.com/giocld/deltatune/releases/latest/download/deltatune-linux-x86_64.tar.gz) |
+
+Older versions are on the [releases page](https://github.com/giocld/deltatune/releases).
+
+On Windows, put both exes in the same folder and run
+`deltatune --install-startup` once to start it at login (it launches through
+`deltatunew.exe`, so no console window pops up). The tray icon has
+everything else. On Linux, `chmod +x` the binary and run
+`deltatune --detach`, or add it to your compositor's autostart.
+
+Fonts are embedded; there's nothing else to install.
+
+## Building from source
 
 ```sh
 cargo build --release
@@ -39,7 +61,7 @@ winget install Rustlang.Rustup
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-### Running in the background
+## Running in the background
 
 Only one overlay service runs per user session; starting a second one prints
 the running PID and exits with status 1 (a named mutex on Windows, an `flock`
@@ -88,7 +110,7 @@ when `TrayIcon` is enabled (the default):
 - Disable it with `--no-tray --set` or `"TrayIcon": false`; the setting
   hot-reloads while running. It has no effect on Linux.
 
-### Platform backends
+## Platform backends
 
 - **Linux/Wayland**: `wlr-layer-shell` overlay surfaces with `wl_shm`,
   MPRIS over D-Bus, inotify config watching, `timerfd`, and Unix signals.
