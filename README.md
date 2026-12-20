@@ -75,6 +75,17 @@ Linux it writes `$XDG_CONFIG_HOME/autostart/deltatune.desktop` (fallback
 `--uninstall-startup` removes that entry. `taskkill /IM deltatune.exe`
 (without `/F`) also exits cleanly.
 
+On Windows the running overlay shows a notification-area (system tray) icon
+when `TrayIcon` is enabled (the default):
+
+- Left-click toggles the overlay visibility.
+- Right-click opens a menu with **Show/Hide overlay**, **Reload settings**,
+  **Open settings file**, **Open log file**, **Start at login** (a checkbox
+  with the same effect as `--install-startup`), and **Quit**.
+- Hovering the icon shows the current track in its tooltip.
+- Disable it with `--no-tray --set` or `"TrayIcon": false`; the setting
+  hot-reloads while running. It has no effect on Linux.
+
 ### Platform backends
 
 - **Linux/Wayland**: `wlr-layer-shell` overlay surfaces with `wl_shm`,
@@ -138,6 +149,8 @@ palette changes.
   `catppuccin`). Theme presets only choose colors; layout and behavior stay
   untouched.
 - `Accent`: master color override.
+- `TrayIcon`: Windows only; show the notification-area tray icon (default
+  `true`, `--tray` / `--no-tray`).
 - `TextColor`, `Outline.Color`, `Background.Color`: explicit colors,
   `"accent"`, or `"auto"`.
 - `Format`: template supporting `{title}`, `{artist}`, `{album}`, `{player}`,

@@ -27,6 +27,7 @@ enum Override {
     Opacity(f64),
     Artist(bool),
     Status(bool),
+    Tray(bool),
     HideAfter(Option<f32>),
     Format(String),
     Appear(f32),
@@ -213,6 +214,7 @@ fn apply_one(settings: &mut Settings, o: &Override) {
         Override::Opacity(f) => settings.window_opacity = *f,
         Override::Artist(v) => settings.show_artist_name = *v,
         Override::Status(v) => settings.show_playback_status = *v,
+        Override::Tray(v) => settings.tray_icon = *v,
         Override::HideAfter(v) => settings.hide_automatically = *v,
         Override::Format(s) => settings.format = s.clone(),
         Override::Appear(f) => settings.animation.appear_duration = *f,
@@ -419,6 +421,8 @@ impl Cli {
                 "--no-artist" => cli.overrides.push(Override::Artist(false)),
                 "--status" | "--playback-status" => cli.overrides.push(Override::Status(true)),
                 "--no-status" => cli.overrides.push(Override::Status(false)),
+                "--tray" => cli.overrides.push(Override::Tray(true)),
+                "--no-tray" => cli.overrides.push(Override::Tray(false)),
                 "--hide-after" => {
                     let raw = next(&arg)?;
                     let value = if raw.eq_ignore_ascii_case("never") {
@@ -501,6 +505,7 @@ Appearance:\n  \
 Behavior:\n  \
   --artist / --no-artist   show/hide artist name\n  \
   --status / --no-status   show/hide playback status icon\n  \
+  --tray / --no-tray       Windows: show or hide the notification-area icon\n  \
   --hide-after SEC|never   hide automatically after N seconds\n  \
   --format TEMPLATE        text template: {{title}}, {{artist}}, {{album}}, {{player}},\n  \
                            {{status}}, {{statusIcon}}\n  \
@@ -772,5 +777,28 @@ mod tests {
         assert!(cli.show);
         assert!(cli.preview);
         assert!(cli.doctor);
+    }
+
+    #[test]
+    fn tray_flags() {
+        let plain = Cli::parse_from(args(&[])).unwrap();
+        let mut s = Settings::default();
+        assert!(s.tray_icon);
+        plain.apply_overrides(&mut s);
+        assert!(s.tray_icon);
+
+        let tray = Cli::parse_from(args(&["--tray"])).unwrap();
+        let mut s = Settings {
+            tray_icon: false,
+            ..Settings::default()
+        };
+        tray.apply_overrides(&mut s);
+        assert!(s.tray_icon);
+
+        let no_tray = Cli::parse_from(args(&["--no-tray"])).unwrap();
+        let mut s = Settings::default();
+        no_tray.apply_overrides(&mut s);
+        assert!(!s.tray_icon);
+        assert_eq!(no_tray.action(), Action::Run);
     }
 }

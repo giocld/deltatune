@@ -28,13 +28,30 @@ pub fn uninstall() -> Result<String, String> {
     }
 }
 
+/// Whether the per-user autostart entry currently exists.
+#[allow(dead_code)]
+pub fn is_installed() -> bool {
+    #[cfg(windows)]
+    {
+        platform::is_installed()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::is_installed()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegGetValueW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
     };
 
     const RUN_KEY_STR: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -115,6 +132,24 @@ mod platform {
             ))
         }
     }
+
+    pub fn is_installed() -> bool {
+        // Passing a null buffer and a size pointer asks only whether the value
+        // exists and is a string; ERROR_SUCCESS means it is present.
+        let mut size = 0u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                VALUE_NAME,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        status == ERROR_SUCCESS
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -179,5 +214,10 @@ mod platform {
             }
             Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_installed() -> bool {
+        autostart_path().map(|p| p.exists()).unwrap_or(false)
     }
 }

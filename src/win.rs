@@ -5,19 +5,24 @@ use crate::display::{Display, MediaInfo};
 use crate::font::Fonts;
 use crate::render;
 use crate::smtc;
+use crate::startup;
 use crate::theme;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+
+#[path = "tray.rs"]
+mod tray;
+
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetMonitorInfoW, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
@@ -33,13 +38,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Shell::NIN_SELECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
-    KillTimer, PostMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndMenu, GetClassNameW,
+    GetMessageW, KillTimer, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -52,6 +59,47 @@ const POLL_INTERVAL_MS: u32 = 250;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Set while the tray menu runs its own modal message loop.
+static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Control messages (bit n = WM_APP + n) that arrived while the menu was open.
+static DEFERRED_APP_MSGS: AtomicU32 = AtomicU32::new(0);
+
+/// `TrackPopupMenu` dispatches posted messages straight to `wnd_proc`, so our
+/// own loop never sees them. Remember host control messages that arrive
+/// meanwhile and re-post them once the menu has closed.
+fn defer_while_menu_open(hwnd: HWND, msg: u32) -> bool {
+    let first = control::WM_APP_MEDIA;
+    let last = control::WM_APP_QUIT;
+    if !MENU_ACTIVE.load(Ordering::SeqCst)
+        || hwnd.0 as isize != HOST_HWND.load(Ordering::SeqCst)
+        || !(first..=last).contains(&msg)
+    {
+        return false;
+    }
+    DEFERRED_APP_MSGS.fetch_or(1 << (msg - WM_APP), Ordering::SeqCst);
+    if msg == control::WM_APP_QUIT {
+        unsafe {
+            let _ = EndMenu();
+        }
+    }
+    true
+}
+
+fn repost_deferred(host: HWND) {
+    let pending = DEFERRED_APP_MSGS.swap(0, Ordering::SeqCst);
+    for bit in 0..32u32 {
+        if pending & (1 << bit) != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(host), WM_APP + bit, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn taskbar_created_message() -> u32 {
+    TASKBAR_CREATED.load(Ordering::SeqCst)
+}
 
 fn shutdown_signal() -> &'static (Mutex<bool>, Condvar) {
     static SIGNAL: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
@@ -98,7 +146,17 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
-            let _ = PostMessageW(Some(hwnd), control::WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
+            // Overlay windows also receive some of these (notably
+            // WM_DPICHANGED); always route the relayout to the host window.
+            let host = HOST_HWND.load(Ordering::SeqCst);
+            if host != 0 {
+                let _ = PostMessageW(
+                    Some(HWND(host as *mut c_void)),
+                    control::WM_APP_RELAYOUT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
             LRESULT(0)
         }
         WM_WINDOWPOSCHANGING => {
@@ -111,6 +169,7 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        x if defer_while_menu_open(hwnd, x) => LRESULT(0),
         x if x == control::WM_APP_RELAYOUT => LRESULT(0),
         // `taskkill` without /F, or a shutdown helper, asks politely: route it
         // through the normal exit path so the PID file is cleaned up.
@@ -374,11 +433,83 @@ struct App {
     events_rx: async_channel::Receiver<smtc::BackendEvent>,
     last_advance: Instant,
     anim_timer: Option<u32>,
+    tray: Option<tray::Tray>,
     dirty: bool,
     quit: bool,
 }
 
 impl App {
+    fn update_tray_tooltip(&mut self) {
+        let text = tray::tooltip_text(self.display.current.as_ref());
+        if let Some(tray) = self.tray.as_mut() {
+            tray.set_tooltip(&text);
+        }
+    }
+
+    fn sync_tray(&mut self) {
+        if self.settings.tray_icon {
+            if self.tray.is_some() {
+                self.update_tray_tooltip();
+                return;
+            }
+            let tooltip = tray::tooltip_text(self.display.current.as_ref());
+            match tray::create_icon().and_then(|icon| tray::Tray::add(self.host, icon, &tooltip)) {
+                Ok(tray) => {
+                    eprintln!("deltatune: tray icon added");
+                    self.tray = Some(tray);
+                }
+                Err(e) => eprintln!("deltatune: failed to add tray icon: {e}"),
+            }
+        } else if self.tray.is_some() {
+            self.tray = None;
+            eprintln!("deltatune: tray icon removed");
+        }
+    }
+
+    fn post_to_host(&self, msg: u32) {
+        unsafe {
+            let _ = PostMessageW(Some(self.host), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn show_tray_menu(&mut self, x: i32, y: i32) {
+        let installed = startup::is_installed();
+        MENU_ACTIVE.store(true, Ordering::SeqCst);
+        let action = tray::show_menu(self.host, x, y, self.display.visible_override, installed);
+        MENU_ACTIVE.store(false, Ordering::SeqCst);
+        repost_deferred(self.host);
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            tray::MenuAction::ToggleOverlay => self.post_to_host(control::WM_APP_TOGGLE),
+            tray::MenuAction::ReloadSettings => self.post_to_host(control::WM_APP_RELOAD),
+            tray::MenuAction::Quit => self.post_to_host(control::WM_APP_QUIT),
+            tray::MenuAction::OpenSettings => {
+                if let Err(e) = tray::open_path_or_folder(self.host, &self.config_path) {
+                    eprintln!("deltatune: failed to open settings file: {e}");
+                }
+            }
+            tray::MenuAction::OpenLog => {
+                let path = crate::logfile::default_log_path();
+                if let Err(e) = tray::open_path_or_folder(self.host, &path) {
+                    eprintln!("deltatune: failed to open log file: {e}");
+                }
+            }
+            tray::MenuAction::ToggleStartup => {
+                let result = if installed {
+                    startup::uninstall()
+                } else {
+                    startup::install()
+                };
+                match result {
+                    Ok(message) => eprintln!("deltatune: {message}"),
+                    Err(e) => eprintln!("deltatune: {e}"),
+                }
+            }
+        }
+    }
+
     fn advance_to(&mut self, now: Instant) {
         let dt = now
             .saturating_duration_since(self.last_advance)
@@ -394,6 +525,7 @@ impl App {
         if self.display.on_media(media, &self.settings, &self.fonts) {
             self.dirty = true;
         }
+        self.update_tray_tooltip();
     }
 
     fn on_progress(&mut self, info: smtc::ProgressInfo) {
@@ -455,6 +587,7 @@ impl App {
                 {
                     self.dirty = true;
                 }
+                self.sync_tray();
                 self.dirty = true;
             }
             Err(e) => {
@@ -689,6 +822,28 @@ impl App {
             x if x == control::WM_APP_QUIT && msg.hwnd == self.host => {
                 self.quit = true;
             }
+            x if x != 0 && x == taskbar_created_message() && msg.hwnd == self.host => {
+                match self.tray.as_mut() {
+                    Some(tray) => {
+                        if let Err(e) = tray.readd() {
+                            eprintln!("deltatune: failed to restore tray icon: {e}");
+                        }
+                    }
+                    // Started before the taskbar existed (e.g. from the Run
+                    // key at login): the first add failed, so try again now.
+                    None => self.sync_tray(),
+                }
+            }
+            x if x == tray::WM_APP_TRAY && msg.hwnd == self.host => {
+                let event = (msg.lParam.0 & 0xFFFF) as u32;
+                let x = (msg.wParam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                match event {
+                    WM_LBUTTONUP | NIN_SELECT | tray::NIN_KEYSELECT => self.toggle_visible(),
+                    WM_CONTEXTMENU => self.show_tray_menu(x, y),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -920,6 +1075,10 @@ pub fn run(
         }
     };
     HOST_HWND.store(host.0 as isize, Ordering::SeqCst);
+    TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        Ordering::SeqCst,
+    );
     reset_shutdown_signal();
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
@@ -960,9 +1119,11 @@ pub fn run(
         events_rx,
         last_advance: Instant::now(),
         anim_timer: None,
+        tray: None,
         dirty: true,
         quit: false,
     };
+    app.sync_tray();
 
     unsafe {
         SetTimer(Some(host), TIMER_POLL, POLL_INTERVAL_MS, None);
@@ -1004,6 +1165,8 @@ pub fn run(
     }
 
     app.windows.clear();
+    // Drop the tray (NIM_DELETE + DestroyIcon) before destroying the host window.
+    app.tray = None;
     drop(app);
     pidfile.cleanup();
     drop(pidfile);
