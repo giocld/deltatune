@@ -24,6 +24,28 @@ use display::{MediaInfo, PlaybackStatus};
 use font::Fonts;
 use std::path::{Path, PathBuf};
 
+/// Set in the child spawned by `--detach`; tells it that the parent may still
+/// hold the single-instance lock for a moment while it starts.
+const DETACHED_PARENT_ENV: &str = "DELTATUNE_DETACHED_PARENT";
+
+/// Acquire the single-instance lock. A child spawned by `--detach` retries for
+/// up to ~3 s because the parent releases the lock only right after spawning.
+fn acquire_instance(detached_child: bool) -> Result<control::InstanceGuard, String> {
+    if !detached_child {
+        return control::acquire_instance();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match control::acquire_instance() {
+            Ok(guard) => return Ok(guard),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn load_settings_file(path: &Path) -> Result<(Settings, String), String> {
     if !path.exists() {
         return Ok((Settings::default(), String::new()));
@@ -346,6 +368,10 @@ fn run_control(cli: &Cli) -> i32 {
 }
 
 fn main() {
+    let detached_child = std::env::var_os(DETACHED_PARENT_ENV).is_some();
+    if detached_child {
+        std::env::remove_var(DETACHED_PARENT_ENV);
+    }
     let cli = match Cli::parse() {
         Ok(c) => c,
         Err(e) => {
@@ -468,7 +494,7 @@ fn main() {
 
     // One overlay service per user session. With --detach, check before
     // spawning so the error reaches the terminal instead of the log file.
-    let instance = match control::acquire_instance() {
+    let instance = match acquire_instance(detached_child) {
         Ok(guard) => guard,
         Err(e) => {
             eprintln!("deltatune: {e}");
@@ -476,8 +502,19 @@ fn main() {
         }
     };
     if cli.detach {
-        drop(instance);
-        std::process::exit(spawn_detached());
+        std::process::exit(spawn_detached(&cli, instance));
+    }
+    // Write the PID file immediately so control commands arriving before the
+    // backend is ready cannot race with a stale PID file. The backend's
+    // PidFile::create later rewrites the same PID and owns normal cleanup.
+    let pid_path = control::pidfile_path();
+    let own_pid = std::process::id();
+    if let Err(e) = control::write_pidfile(&pid_path, own_pid) {
+        eprintln!(
+            "deltatune: failed to write PID file {}: {e}",
+            pid_path.display()
+        );
+        std::process::exit(1);
     }
     #[cfg(windows)]
     win::hide_own_console();
@@ -486,6 +523,7 @@ fn main() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("deltatune: {e}");
+            let _ = control::remove_pidfile_if(&pid_path, own_pid);
             std::process::exit(1);
         }
     };
@@ -500,6 +538,7 @@ fn main() {
         eprintln!("deltatune: this platform is not supported");
         1
     };
+    let _ = control::remove_pidfile_if(&pid_path, own_pid);
     drop(instance);
     if exit_code != 0 {
         std::process::exit(exit_code);
@@ -507,8 +546,10 @@ fn main() {
 }
 
 /// Re-launch this executable without `--detach`, detached from the terminal,
-/// with output appended to `deltatune.log` next to the PID file.
-fn spawn_detached() -> i32 {
+/// with output appended to the log file next to the PID file. `instance` is
+/// held until the child has been spawned and then dropped so the child can
+/// take the single-instance lock.
+fn spawn_detached(cli: &Cli, instance: control::InstanceGuard) -> i32 {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -528,7 +569,13 @@ fn spawn_detached() -> i32 {
     };
 
     let mut cmd = Command::new(exe);
-    cmd.args(std::env::args_os().skip(1).filter(|a| a != "--detach"))
+    let args = std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .filter(|(index, _)| !cli.detach_arg_indices.contains(index))
+        .map(|(_, arg)| arg);
+    cmd.args(args)
+        .env(DETACHED_PARENT_ENV, std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
@@ -574,6 +621,7 @@ fn spawn_detached() -> i32 {
             return 1;
         }
     };
+    drop(instance);
     let child_pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

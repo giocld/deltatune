@@ -152,8 +152,37 @@ mod platform {
     }
 }
 
+/// Quote a path for the `Exec=` key of a `.desktop` file.
+///
+/// `%` is doubled so it is not interpreted as a field code (also inside
+/// quotes), and characters with special meaning in the Exec grammar are
+/// backslash-escaped inside double quotes.
+#[cfg(any(target_os = "linux", test))]
+fn quote_exec(path: &str) -> String {
+    if path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+    {
+        return path.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::quote_exec;
     use std::path::PathBuf;
 
     fn autostart_path() -> Result<PathBuf, String> {
@@ -168,24 +197,6 @@ mod platform {
             );
         };
         Ok(base.join("autostart").join("deltatune.desktop"))
-    }
-
-    fn quote_exec(path: &str) -> String {
-        if path
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
-        {
-            return path.to_string();
-        }
-        let mut out = String::from("\"");
-        for c in path.chars() {
-            if matches!(c, '\\' | '"' | '`' | '$') {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out.push('"');
-        out
     }
 
     pub fn install() -> Result<String, String> {
@@ -219,5 +230,27 @@ mod platform {
     #[allow(dead_code)]
     pub fn is_installed() -> bool {
         autostart_path().map(|p| p.exists()).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_exec;
+
+    #[test]
+    fn quote_exec_escapes_desktop_entry_specials() {
+        assert_eq!(quote_exec("/usr/bin/deltatune"), "/usr/bin/deltatune");
+        assert_eq!(
+            quote_exec("/opt/delta tune/deltatune"),
+            "\"/opt/delta tune/deltatune\""
+        );
+        assert_eq!(
+            quote_exec("/opt/100%/deltatune"),
+            "\"/opt/100%%/deltatune\""
+        );
+        assert_eq!(
+            quote_exec("/opt/a\"b$c`d\\e%f"),
+            "\"/opt/a\\\"b\\$c\\`d\\\\e%%f\""
+        );
     }
 }

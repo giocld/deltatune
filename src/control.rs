@@ -167,7 +167,48 @@ mod platform {
         if pid == 0 {
             return false;
         }
-        Path::new(&format!("/proc/{pid}")).exists()
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return Path::new(&format!("/proc/{pid}")).exists();
+        };
+        // The comm field is `(name)` and may itself contain spaces or `)`;
+        // the process state is the first field after the last `)`.
+        let state = stat
+            .rfind(')')
+            .and_then(|close| stat[close + 1..].trim_start().chars().next());
+        // Zombies (and dead tasks) are not running instances.
+        match state {
+            Some('Z') | Some('X') | Some('x') | None => false,
+            Some(_) => true,
+        }
+    }
+
+    /// Fallback identity check when `/proc/<pid>/exe` cannot be read: compare
+    /// the kernel's 15-character comm name with our executable's file name.
+    fn comm_matches(pid: u32, current_exe: &Path) -> bool {
+        let Some(name) = current_exe.file_name() else {
+            return false;
+        };
+        let expected: String = name.to_string_lossy().chars().take(15).collect();
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|comm| comm.trim_end() == expected)
+            .unwrap_or(false)
+    }
+
+    /// Whether `pid` is actually a deltatune executable, not an unrelated
+    /// process that reused the PID from a stale PID file.
+    fn is_deltatune_process(pid: u32) -> bool {
+        let Ok(current) = std::env::current_exe() else {
+            return false;
+        };
+        match std::fs::read_link(format!("/proc/{pid}/exe")) {
+            // Compare executable *names*, not full paths: after a NixOS or
+            // package upgrade the running instance still lives at the old
+            // store path (or shows as "... (deleted)") while this command runs
+            // from the new one. The name still rules out an unrelated process
+            // that reused a stale PID.
+            Ok(proc_exe) => exe_names_match(&proc_exe, &current),
+            Err(_) => comm_matches(pid, &current),
+        }
     }
 
     fn send_signal(pid: u32, signal: i32) -> io::Result<()> {
@@ -198,6 +239,12 @@ mod platform {
         if !instance_running() {
             return Err(format!(
                 "stale PID file {}: no running deltatune instance",
+                path.display()
+            ));
+        }
+        if !is_deltatune_process(pid) {
+            return Err(format!(
+                "stale PID file {}: process {pid} is not deltatune",
                 path.display()
             ));
         }
@@ -344,7 +391,7 @@ mod platform {
 
 #[cfg(any(windows, target_os = "linux"))]
 pub use platform::{
-    acquire_instance, instance_running, pidfile_path, process_exists, signal_running,
+    acquire_instance, instance_running, pidfile_path, process_exists, signal_running, InstanceGuard,
 };
 
 /// Wait until the single-instance lock is released, polling every 50 ms.
@@ -373,6 +420,23 @@ fn already_running_message() -> String {
         ),
         None => "deltatune is already running; use --toggle, --reload or --set to control it"
             .to_string(),
+    }
+}
+
+/// Whether two executable paths name the same program. The kernel appends
+/// " (deleted)" to `/proc/<pid>/exe` when the running binary was replaced.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn exe_names_match(proc_exe: &Path, current: &Path) -> bool {
+    let name = |p: &Path| {
+        p.file_name().map(|n| {
+            n.to_string_lossy()
+                .trim_end_matches(" (deleted)")
+                .to_string()
+        })
+    };
+    match (name(proc_exe), name(current)) {
+        (Some(a), Some(b)) => !a.is_empty() && a == b,
+        _ => false,
     }
 }
 
@@ -481,5 +545,20 @@ mod tests {
         assert!(!process_exists(0));
         assert!(!process_exists(u32::MAX));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_names_match_across_upgrades() {
+        let new = Path::new("/nix/store/bbb-deltatune/bin/deltatune");
+        assert!(exe_names_match(
+            Path::new("/nix/store/aaa-deltatune/bin/deltatune"),
+            new
+        ));
+        assert!(exe_names_match(
+            Path::new("/nix/store/aaa-deltatune/bin/deltatune (deleted)"),
+            new
+        ));
+        assert!(!exe_names_match(Path::new("/usr/bin/firefox"), new));
+        assert!(!exe_names_match(Path::new("/"), new));
     }
 }

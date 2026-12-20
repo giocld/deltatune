@@ -104,28 +104,36 @@ const KNOWN_PLAYERS: &[(&str, &str)] = &[
     ("deezer", "deezer"),
 ];
 
+/// Strip a trailing `.exe` (case-insensitive) from `s`.
+fn strip_exe(s: &str) -> &str {
+    if s.len() >= 4
+        && s.is_char_boundary(s.len() - 4)
+        && s[s.len() - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
 /// Turn a Windows app user model id into a short, lowercase player name.
 pub fn friendly_player(aumid: &str) -> String {
     let base = aumid.split('!').next().unwrap_or(aumid);
-    let family = base.split('_').next().unwrap_or(base).to_ascii_lowercase();
+    let last = base.rsplit(['\\', '/']).next().unwrap_or(base);
+    let cleaned = strip_exe(last);
+    let family = strip_exe(cleaned.split('_').next().unwrap_or(cleaned));
+    let lower = family.to_ascii_lowercase();
     if let Some((_, friendly)) = KNOWN_PLAYERS
         .iter()
-        .find(|(prefix, _)| family.starts_with(prefix))
+        .find(|(prefix, _)| lower.starts_with(prefix))
     {
         return (*friendly).to_string();
     }
-    let lower = base.to_ascii_lowercase();
-    let without_exe = match lower.find(".exe") {
-        Some(idx) => &base[..idx],
-        None => base,
-    };
-    let trimmed = without_exe.split('_').next().unwrap_or(without_exe);
-    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
-    name.trim().to_ascii_lowercase()
+    lower
 }
 
 const ASYNC_STATUS_STARTED: i32 = 0;
-const ASYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const ASYNC_TIMEOUT: Duration = Duration::from_secs(1);
 const ASYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Wait for a WinRT async operation with a bounded timeout. On timeout the
@@ -154,17 +162,56 @@ fn read_hstring(getter: impl FnOnce() -> windows::core::Result<windows::core::HS
     getter().map(|h| h.to_string_lossy()).unwrap_or_default()
 }
 
-fn read_session(
-    session: &GlobalSystemMediaTransportControlsSession,
+/// Compute the playback position in microseconds from raw SMTC timeline
+/// values (100 ns units) without trusting unset (<= 0) or future timestamps.
+fn timeline_position_us(
+    pos_100: i64,
+    end_100: i64,
+    last_updated_ft: i64,
     now_ft: i64,
-) -> Option<Snapshot> {
+    playing: bool,
+    rate: f64,
+) -> (i64, Option<i64>) {
+    let duration_us = if end_100 > 0 {
+        Some(end_100 / 10)
+    } else {
+        None
+    };
+    if pos_100 <= 0 && end_100 <= 0 {
+        return (0, None);
+    }
+    let mut pos = (pos_100 / 10).max(0);
+    if playing && last_updated_ft > 0 && last_updated_ft <= now_ft {
+        let elapsed_us = (now_ft - last_updated_ft) / 10;
+        let scaled = elapsed_us as f64 * rate;
+        if scaled.is_finite() && scaled > 0.0 {
+            pos = pos.saturating_add(scaled as i64);
+        }
+    }
+    if let Some(d) = duration_us {
+        pos = pos.clamp(0, d);
+    }
+    (pos.max(0), duration_us)
+}
+
+enum ReadOutcome {
+    Ready(Snapshot),
+    TimedOut,
+    Unavailable,
+}
+
+fn read_session(session: &GlobalSystemMediaTransportControlsSession) -> ReadOutcome {
     let aumid = session
         .SourceAppUserModelId()
         .map(|h| h.to_string_lossy())
         .unwrap_or_default();
     let player = friendly_player(&aumid);
-    let info = session.GetPlaybackInfo().ok()?;
-    let raw_status = info.PlaybackStatus().ok()?;
+    let Ok(info) = session.GetPlaybackInfo() else {
+        return ReadOutcome::Unavailable;
+    };
+    let Ok(raw_status) = info.PlaybackStatus() else {
+        return ReadOutcome::Unavailable;
+    };
     let status = if raw_status == WinStatus::Playing {
         PlaybackStatus::Playing
     } else if raw_status == WinStatus::Paused || raw_status == WinStatus::Changing {
@@ -179,36 +226,37 @@ fn read_session(
         .filter(|r| r.is_finite() && *r > 0.0)
         .unwrap_or(1.0);
 
-    let media = wait_async!(session.TryGetMediaPropertiesAsync().ok()?)?;
+    let Ok(op) = session.TryGetMediaPropertiesAsync() else {
+        return ReadOutcome::Unavailable;
+    };
+    let Some(media) = wait_async!(op) else {
+        return ReadOutcome::TimedOut;
+    };
     let title = read_hstring(|| media.Title());
     let artist = read_hstring(|| media.Artist());
     let album = read_hstring(|| media.AlbumTitle());
 
-    let mut position_us = 0i64;
-    let mut duration_us = None;
-    if let Ok(timeline) = session.GetTimelineProperties() {
+    let now_ft = now_filetime_100ns();
+    let (position_us, duration_us) = if let Ok(timeline) = session.GetTimelineProperties() {
         let pos_100 = timeline.Position().map(|t| t.Duration).unwrap_or(0);
         let end_100 = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
         let last_100 = timeline
             .LastUpdatedTime()
             .map(|d| d.UniversalTime)
-            .unwrap_or(now_ft);
-        if end_100 > 0 {
-            duration_us = Some(end_100 / 10);
-        }
-        let mut pos = pos_100 / 10;
-        if status == PlaybackStatus::Playing {
-            let elapsed_100 = (now_ft - last_100).max(0);
-            let elapsed_us = elapsed_100 / 10;
-            pos += (elapsed_us as f64 * playback_rate) as i64;
-        }
-        if let Some(d) = duration_us {
-            pos = pos.clamp(0, d);
-        }
-        position_us = pos.max(0);
-    }
+            .unwrap_or(0);
+        timeline_position_us(
+            pos_100,
+            end_100,
+            last_100,
+            now_ft,
+            status == PlaybackStatus::Playing,
+            playback_rate,
+        )
+    } else {
+        (0, None)
+    };
 
-    Some(Snapshot {
+    ReadOutcome::Ready(Snapshot {
         aumid,
         player,
         title,
@@ -324,18 +372,39 @@ fn current_session_aumid(
         .map(|h| h.to_string_lossy())
 }
 
-fn collect_sessions(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Vec<Snapshot> {
+fn collect_sessions(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    cache: &mut HashMap<String, Snapshot>,
+) -> Vec<Snapshot> {
     let mut out = Vec::new();
     let Ok(list) = manager.GetSessions() else {
         return out;
     };
     let count = list.Size().unwrap_or(0);
-    let now_ft = now_filetime_100ns();
+    let mut live = Vec::new();
     for i in 0..count {
         if let Ok(session) = list.GetAt(i) {
-            if let Some(snapshot) = read_session(&session, now_ft) {
+            let aumid = session
+                .SourceAppUserModelId()
+                .map(|h| h.to_string_lossy())
+                .unwrap_or_default();
+            live.push((session, aumid));
+        }
+    }
+    let live_aumids: Vec<&str> = live.iter().map(|(_, aumid)| aumid.as_str()).collect();
+    cache.retain(|aumid, _| live_aumids.contains(&aumid.as_str()));
+    for (session, aumid) in &live {
+        match read_session(session) {
+            ReadOutcome::Ready(snapshot) => {
+                cache.insert(aumid.clone(), snapshot.clone());
                 out.push(snapshot);
             }
+            ReadOutcome::TimedOut => {
+                if let Some(snapshot) = cache.get(aumid) {
+                    out.push(snapshot.clone());
+                }
+            }
+            ReadOutcome::Unavailable => {}
         }
     }
     out
@@ -363,33 +432,62 @@ impl Drop for Subscription {
     }
 }
 
+/// Match `subscribed` items against `live` items by equality, one-to-one.
+/// Returns the indices into `subscribed` to remove and the indices into
+/// `live` to add.
+fn reconcile<T: PartialEq>(live: &[T], subscribed: &[T]) -> (Vec<usize>, Vec<usize>) {
+    let mut subscribed_matched = vec![false; subscribed.len()];
+    let mut live_matched = vec![false; live.len()];
+    for (li, item) in live.iter().enumerate() {
+        if let Some(si) =
+            (0..subscribed.len()).find(|&si| !subscribed_matched[si] && &subscribed[si] == item)
+        {
+            subscribed_matched[si] = true;
+            live_matched[li] = true;
+        }
+    }
+    let to_remove = subscribed_matched
+        .iter()
+        .enumerate()
+        .filter(|(_, matched)| !**matched)
+        .map(|(i, _)| i)
+        .collect();
+    let to_add = live_matched
+        .iter()
+        .enumerate()
+        .filter(|(_, matched)| !**matched)
+        .map(|(i, _)| i)
+        .collect();
+    (to_remove, to_add)
+}
+
 /// Keep exactly one subscription per live session. A player that closes and
 /// reopens gets a new session object with the same app id, so sessions are
 /// compared by identity, not only by key.
 fn sync_subscriptions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
-    subscribed: &mut HashMap<String, Subscription>,
+    subscribed: &mut Vec<Subscription>,
     notify: &std::sync::mpsc::Sender<()>,
 ) {
     let Ok(list) = manager.GetSessions() else {
         return;
     };
-    let mut live: HashMap<String, GlobalSystemMediaTransportControlsSession> = HashMap::new();
+    let mut live = Vec::new();
     for i in 0..list.Size().unwrap_or(0) {
         if let Ok(session) = list.GetAt(i) {
-            let key = session
-                .SourceAppUserModelId()
-                .map(|h| h.to_string_lossy())
-                .unwrap_or_default();
-            live.insert(key, session);
+            live.push(session);
         }
     }
-    subscribed.retain(|key, sub| live.get(key) == Some(&sub.session));
-    for (key, session) in live {
-        if let std::collections::hash_map::Entry::Vacant(slot) = subscribed.entry(key) {
-            let tokens = subscribe_session(&session, notify);
-            slot.insert(Subscription { session, tokens });
-        }
+    let existing: Vec<GlobalSystemMediaTransportControlsSession> =
+        subscribed.iter().map(|sub| sub.session.clone()).collect();
+    let (to_remove, to_add) = reconcile(&live, &existing);
+    for &i in to_remove.iter().rev() {
+        subscribed.remove(i);
+    }
+    for &i in &to_add {
+        let session = live[i].clone();
+        let tokens = subscribe_session(&session, notify);
+        subscribed.push(Subscription { session, tokens });
     }
 }
 
@@ -491,13 +589,14 @@ fn worker_main(
         Ok(())
     }));
 
-    let mut subscribed: HashMap<String, Subscription> = HashMap::new();
+    let mut subscribed: Vec<Subscription> = Vec::new();
+    let mut cache: HashMap<String, Snapshot> = HashMap::new();
     let mut last_media: Option<Option<MediaInfo>> = None;
 
     loop {
         sync_subscriptions(&manager, &mut subscribed, &notify_tx);
 
-        let snapshots = collect_sessions(&manager);
+        let snapshots = collect_sessions(&manager, &mut cache);
         let prefs_now = prefs.lock().unwrap().clone();
         let current_aumid = current_session_aumid(&manager);
         let best = select_best(&snapshots, &prefs_now, current_aumid.as_deref());
@@ -564,7 +663,7 @@ pub fn list_players() -> Result<Vec<String>, String> {
 pub fn current_media(prefs: &PlayerPrefs) -> Result<Option<MediaInfo>, String> {
     com_init();
     let manager = request_manager().map_err(|e| format!("SMTC unavailable: {e}"))?;
-    let snapshots = collect_sessions(&manager);
+    let snapshots = collect_sessions(&manager, &mut HashMap::new());
     let current_aumid = current_session_aumid(&manager);
     Ok(select_best(&snapshots, prefs, current_aumid.as_deref()).map(|s| s.media()))
 }
@@ -615,7 +714,114 @@ mod tests {
         assert_eq!(friendly_player("TIDAL.exe"), "tidal");
         assert_eq!(friendly_player("Deezer.exe"), "deezer");
         assert_eq!(friendly_player("C:\\Apps\\MusicApp.exe"), "musicapp");
+        assert_eq!(
+            friendly_player("C:\\Users\\John_Doe\\Apps\\AIMP.exe"),
+            "aimp"
+        );
+        assert_eq!(
+            friendly_player("C:\\Program Files\\VideoLAN\\VLC\\vlc.exe"),
+            "vlc"
+        );
+        assert_eq!(friendly_player("D:\\my_tools\\foo_bar.exe"), "foo");
         assert_eq!(friendly_player(""), "");
+    }
+
+    #[test]
+    fn timeline_normal_extrapolation() {
+        // 10 s position (100 ns units), 180 s duration, updated 10 s ago.
+        let now = 1_000_000_000i64;
+        let last = now - 10 * 10_000_000;
+        let (pos, dur) =
+            timeline_position_us(10 * 10_000_000, 180 * 10_000_000, last, now, true, 1.0);
+        assert_eq!(pos, 20_000_000);
+        assert_eq!(dur, Some(180_000_000));
+    }
+
+    #[test]
+    fn timeline_paused_no_extrapolation() {
+        let now = 1_000_000_000i64;
+        let last = now - 10 * 10_000_000;
+        let (pos, dur) =
+            timeline_position_us(10 * 10_000_000, 180 * 10_000_000, last, now, false, 1.0);
+        assert_eq!(pos, 10_000_000);
+        assert_eq!(dur, Some(180_000_000));
+    }
+
+    #[test]
+    fn timeline_rate_two() {
+        let now = 1_000_000_000i64;
+        let last = now - 10 * 10_000_000;
+        let (pos, _) =
+            timeline_position_us(10 * 10_000_000, 180 * 10_000_000, last, now, true, 2.0);
+        assert_eq!(pos, 30_000_000);
+    }
+
+    #[test]
+    fn timeline_unset_last_updated_no_extrapolation() {
+        let now = 1_000_000_000i64;
+        let (pos, dur) = timeline_position_us(10 * 10_000_000, 180 * 10_000_000, 0, now, true, 1.0);
+        assert_eq!(pos, 10_000_000);
+        assert_eq!(dur, Some(180_000_000));
+    }
+
+    #[test]
+    fn timeline_future_last_updated_no_extrapolation() {
+        let now = 1_000_000_000i64;
+        let last = now + 5 * 10_000_000;
+        let (pos, dur) =
+            timeline_position_us(10 * 10_000_000, 180 * 10_000_000, last, now, true, 1.0);
+        assert_eq!(pos, 10_000_000);
+        assert_eq!(dur, Some(180_000_000));
+    }
+
+    #[test]
+    fn timeline_clamps_to_duration() {
+        let now = 10_000_000_000i64;
+        let last = now - 500 * 10_000_000;
+        let (pos, dur) =
+            timeline_position_us(10 * 10_000_000, 180 * 10_000_000, last, now, true, 1.0);
+        assert_eq!(pos, 180_000_000);
+        assert_eq!(dur, Some(180_000_000));
+    }
+
+    #[test]
+    fn timeline_zero_end_gives_none_duration() {
+        let now = 1_000_000_000i64;
+        let last = now - 10 * 10_000_000;
+        let (pos, dur) = timeline_position_us(0, 0, last, now, true, 1.0);
+        assert_eq!(pos, 0);
+        assert_eq!(dur, None);
+        let (pos, dur) = timeline_position_us(10 * 10_000_000, 0, last, now, true, 1.0);
+        assert_eq!(pos, 20_000_000);
+        assert_eq!(dur, None);
+    }
+
+    #[test]
+    fn reconcile_subscriptions_matches_by_identity() {
+        // Live sessions [1, 2] vs subscribed [1, 3]: drop 3, add 2.
+        let (remove, add) = reconcile(&[1, 2], &[1, 3]);
+        assert_eq!(remove, vec![1]);
+        assert_eq!(add, vec![1]);
+
+        // Same app appearing twice in the live list: only the new one is added.
+        let (remove, add) = reconcile(&["app", "app"], &["app"]);
+        assert!(remove.is_empty());
+        assert_eq!(add, vec![1]);
+
+        // Duplicate in subscribed: the extra one is removed.
+        let (remove, add) = reconcile(&["app"], &["app", "app"]);
+        assert_eq!(remove, vec![1]);
+        assert!(add.is_empty());
+
+        // Identical lists: no churn.
+        let (remove, add) = reconcile(&[1, 2, 3], &[1, 2, 3]);
+        assert!(remove.is_empty());
+        assert!(add.is_empty());
+
+        // Empty subscribed: add all.
+        let (remove, add) = reconcile(&[4, 5], &[]);
+        assert!(remove.is_empty());
+        assert_eq!(add, vec![0, 1]);
     }
 
     #[test]
