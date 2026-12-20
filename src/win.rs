@@ -60,6 +60,9 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// "TaskbarCreated" is broadcast as a sent message; the window procedure
+/// re-posts it under this id so the main loop can handle it.
+const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 8;
 /// Set while the tray menu runs its own modal message loop.
 static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Control messages (bit n = WM_APP + n) that arrived while the menu was open.
@@ -73,7 +76,7 @@ fn defer_while_menu_open(hwnd: HWND, msg: u32) -> bool {
     let last = control::WM_APP_QUIT;
     if !MENU_ACTIVE.load(Ordering::SeqCst)
         || hwnd.0 as isize != HOST_HWND.load(Ordering::SeqCst)
-        || !(first..=last).contains(&msg)
+        || !((first..=last).contains(&msg) || msg == WM_APP_TASKBAR_CREATED)
     {
         return false;
     }
@@ -144,7 +147,18 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let is_host = hwnd.0 as isize == HOST_HWND.load(Ordering::SeqCst);
     match msg {
+        // Sent (not posted) by Explorer, so they bypass GetMessageW in the
+        // main loop: forward them into our queue under private ids.
+        x if is_host && x == tray::WM_APP_TRAY => {
+            let _ = PostMessageW(Some(hwnd), tray::WM_APP_TRAY_EVENT, wparam, lparam);
+            LRESULT(0)
+        }
+        x if is_host && x != 0 && x == taskbar_created_message() => {
+            let _ = PostMessageW(Some(hwnd), WM_APP_TASKBAR_CREATED, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             // Overlay windows also receive some of these (notably
             // WM_DPICHANGED); always route the relayout to the host window.
@@ -822,7 +836,7 @@ impl App {
             x if x == control::WM_APP_QUIT && msg.hwnd == self.host => {
                 self.quit = true;
             }
-            x if x != 0 && x == taskbar_created_message() && msg.hwnd == self.host => {
+            x if x == WM_APP_TASKBAR_CREATED && msg.hwnd == self.host => {
                 match self.tray.as_mut() {
                     Some(tray) => {
                         if let Err(e) = tray.readd() {
@@ -834,7 +848,7 @@ impl App {
                     None => self.sync_tray(),
                 }
             }
-            x if x == tray::WM_APP_TRAY && msg.hwnd == self.host => {
+            x if x == tray::WM_APP_TRAY_EVENT && msg.hwnd == self.host => {
                 let event = (msg.lParam.0 & 0xFFFF) as u32;
                 let x = (msg.wParam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;

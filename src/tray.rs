@@ -23,6 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Callback message sent to the host window for tray icon events.
 pub const WM_APP_TRAY: u32 = WM_APP + 6;
+/// `WM_APP_TRAY` re-posted into our own queue. Explorer *sends* tray
+/// callbacks straight to the window procedure, so the main loop would never
+/// see them; the window procedure forwards them under this id instead.
+pub const WM_APP_TRAY_EVENT: u32 = WM_APP + 7;
 /// Keyboard selection notification (NIN_KEYSELECT, missing from windows 0.61).
 pub const NIN_KEYSELECT: u32 = 1025;
 
