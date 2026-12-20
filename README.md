@@ -18,7 +18,7 @@ with native MPRIS support on Linux, SMTC support on Windows, themes, and live
 [giocld/nix-config](https://github.com/giocld/nix-config).
 
 <p align="center">
-  <img src="assets/overlay.png" alt="The overlay showing the current track" width="720">
+  <img src="assets/overlay.png" alt="The overlay showing the current track (nord theme)" width="720">
 </p>
 
 ## Download
